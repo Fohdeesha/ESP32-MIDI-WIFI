@@ -24,7 +24,7 @@
 // tools/patch_webserver.py bounds two waits in the core's WebServer that let
 // one client with no password hang the server, and with it the board (1.10.0,
 // see the script). Never build against a copy it has not patched.
-#if !defined(ESP32_MIDI_WIFI_WEBSERVER_PATCHSET) || ESP32_MIDI_WIFI_WEBSERVER_PATCHSET != 1
+#if !defined(ESP32_MIDI_WIFI_WEBSERVER_PATCHSET) || ESP32_MIDI_WIFI_WEBSERVER_PATCHSET != 2
 #error "WebServer is the core's unpatched copy: the build must use tools/patch_webserver.py's"
 #endif
 
@@ -117,12 +117,17 @@ bool validHostAddr(uint32_t ip, uint32_t mask) {
 // page's own forms send an Origin that matches the Host they were loaded
 // from, and curl (the documented OTA route) sends none at all.
 bool sameOrigin() {
+    if (server.header("Sec-Fetch-Site") == "cross-site") return false;
     if (!server.hasHeader("Origin")) return true;
     String origin = server.header("Origin");
     const int scheme = origin.indexOf("://");
     if (scheme < 0) return false;  // includes "null" (sandboxed/file pages)
     origin = origin.substring(scheme + 3);
-    return origin.equalsIgnoreCase(server.hostHeader());
+    String host = server.hostHeader();
+    // Browsers omit default port :80 in Origin while Host may include it.
+    if (origin.endsWith(":80")) origin = origin.substring(0, origin.length() - 3);
+    if (host.endsWith(":80")) host = host.substring(0, host.length() - 3);
+    return origin.equalsIgnoreCase(host);
 }
 
 // The names this device is actually reached by: an IP literal, or its own mDNS
@@ -131,15 +136,34 @@ bool sameOrigin() {
 // check above passes, and with the documented default password (or none) the
 // page could reflash the bridge. Its Host header still names the attacker's
 // domain, which is refused here.
+bool validIpv6Bracketed(const String& host) {
+    const int close = host.indexOf(']');
+    if (close < 3) return false;
+    for (int i = 1; i < close; i++) {
+        const char c = host[i];
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                        (c >= 'A' && c <= 'F') || c == ':' || c == '.';
+        if (!ok) return false;
+    }
+    if (close + 1 == (int)host.length()) return true;
+    if (host[close + 1] != ':') return false;
+    return allDigits(host.substring(close + 2));
+}
+
 bool hostOk() {
     String host = server.hostHeader();
-    if (host.length() && host[0] == '[') return true;  // IPv6 literal
+    if (host.length() && host[0] == '[') return validIpv6Bracketed(host);
     const int colon = host.indexOf(':');
     if (colon >= 0) host = host.substring(0, colon);
     if (host.endsWith(".")) host = host.substring(0, host.length() - 1);
     if (validIpv4(host)) return true;
     const String name = WifiNet::hostname();
     return host.equalsIgnoreCase(name) || host.equalsIgnoreCase(name + ".local");
+}
+
+void noCacheHeaders() {
+    server.sendHeader("Cache-Control", "no-store");
+    server.sendHeader("X-Content-Type-Options", "nosniff");
 }
 
 bool refuseCrossOrigin(const char* what = "to change settings") {
@@ -887,6 +911,7 @@ void handleApiScanPost() {
 }
 
 // Saves the settings and reboots into them; reports the failure otherwise.
+// Callers (handleConfigPost, handleImportPost) already set noCacheHeaders().
 void saveAndReboot(const Config::Values& v, const char* done) {
     const bool ok = Config::save(v);
     server.send(ok ? 200 : 500, "text/html",
@@ -902,6 +927,7 @@ void saveAndReboot(const Config::Values& v, const char* done) {
 void handleConfigPost() {
     if (!authOk()) return server.requestAuthentication();
     if (refuseCrossOrigin()) return;
+    noCacheHeaders();
     Config::Values v = Config::get();
     String ssid = server.arg("ssid");
     // A network picked from the scan list whose name is not valid UTF-8 comes
@@ -918,7 +944,8 @@ void handleConfigPost() {
     String tip = server.arg("tip");
     tip.trim();
     const String webpass = server.arg("webpass");
-    const String tport = server.arg("tport");
+    String tport = server.arg("tport");
+    tport.trim();
     const char* bad = badSsid(ssid);
     if (!bad) bad = badWifiPass(pass);
     if (!bad && name.length()) bad = badSessionName(name);
@@ -1264,6 +1291,17 @@ String applySettingsFile(char* doc, size_t len, Config::Values& v, int& applied,
     doc[len] = '\0';
     if (memchr(doc, 0, len) || !validUtf8(doc)) return "the file is not UTF-8 text";
     static JsonMember members[32];
+    // Release every String buffer on return so a rejected import cannot retain
+    // heap memory (or plaintext passwords) until the next reboot.
+    struct ClearMembers {
+        JsonMember* m;
+        ~ClearMembers() {
+            for (int i = 0; i < 32; i++) {
+                m[i].key = String();
+                m[i].value = String();
+            }
+        }
+    } clearGuard{members};
     int n = 0;
     FlatJsonReader reader(doc, len);
     if (const char* err = reader.read(members, 32, n)) {
@@ -1402,6 +1440,7 @@ void handleImportPost() {
     }
     if (!authOk()) return server.requestAuthentication();
     if (refuseCrossOrigin()) return;
+    noCacheHeaders();
     if (!got || !s_importAllowed || (s_importLen == 0 && !s_importNamed)) {
         server.send(400, "text/html", "Not imported: no settings file was selected.");
         return;
@@ -1434,6 +1473,7 @@ void handleUpdatePost() {
     }
     if (!authOk()) return server.requestAuthentication();
     if (refuseCrossOrigin()) return;
+    noCacheHeaders();
     if (!uploadAuthorized) {
         server.send(401, "text/plain", "unauthorized");
         return;
@@ -1478,7 +1518,13 @@ void handleUpdateUpload() {
         server.allowLongUpload();
         Serial.printf("[web] firmware upload start: %s\n", up.filename.c_str());
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
-            Serial.printf("[web] OTA begin failed: %s\n", Update.errorString());
+            const String err = Update.errorString();
+            Serial.printf("[web] OTA begin failed: %s\n", err.c_str());
+            noCacheHeaders();
+            server.send(500, "text/html", "Update failed: " + err);
+            server.abortUpload();
+            uploadAuthorized = false;
+            uploadAnswered = true;
         }
     } else if (up.status == UPLOAD_FILE_WRITE) {
         if (!uploadAuthorized) return;
@@ -1487,10 +1533,13 @@ void handleUpdateUpload() {
         // fed for anyone, a client trickling a refused one held loop() for good.
         BootGuard::feedWatchdog();
         if (Update.write(up.buf, up.currentSize) != up.currentSize || Update.hasError()) {
-            // Not an image, or too big for the slot: answer now and stop
-            // reading, rather than take in the rest of a file that cannot be
-            // flashed. The ABORTED callback that follows cleans up.
-            server.send(500, "text/html", String("Update failed: ") + Update.errorString());
+            // Not an image, or too big for the slot: answer now, abort Update
+            // immediately (if this was the last chunk, UPLOAD_FILE_ABORTED will
+            // not fire), and stop reading.
+            const String err = Update.errorString();
+            Update.abort();
+            noCacheHeaders();
+            server.send(500, "text/html", "Update failed: " + err);
             server.abortUpload();
             uploadAuthorized = false;
             uploadAnswered = true;
@@ -1512,7 +1561,8 @@ void handleUpdateUpload() {
             Serial.printf("[web] firmware upload failed: %s\n", Update.errorString());
         }
     } else if (up.status == UPLOAD_FILE_ABORTED) {
-        Update.abort();
+        if (uploadAuthorized) Update.abort();
+        uploadAuthorized = false;
         uploadAnswered = false;  // the request ends here: no handler follows
         Serial.println("[web] firmware upload aborted");
     }
@@ -1525,6 +1575,7 @@ void handleRebootPost() {
     if (!authOk()) return server.requestAuthentication();
     if (refuseCrossOrigin()) return;
     Serial.println("[web] reboot requested");
+    noCacheHeaders();
     server.send(200, "text/html",
                 "<meta http-equiv='refresh' content='10;url=/'>Rebooting...");
     BootGuard::markStable();
@@ -1615,11 +1666,12 @@ void handleDiag() {
         // times one was full with datagrams still waiting in lwIP, which
         // drops past 6 of them; it should stay 0. task=0 means the receive
         // task never started and the MIDI task polls instead.
-        char buf[112];
-        snprintf(buf, sizeof(buf), "\nrtp_rx=queued_max=%lu full=%lu slots=%lu psram=%d task=%d",
+        char buf[128];
+        snprintf(buf, sizeof(buf),
+                 "\nrtp_rx=queued_max=%lu full=%lu slots=%lu psram=%d task=%d tx_fail=%lu",
                  (unsigned long)BufferedUDP::queuedMax(), (unsigned long)BufferedUDP::fullCount(),
                  (unsigned long)BufferedUDP::slotsEach(), BufferedUDP::inPsram() ? 1 : 0,
-                 BufferedUDP::taskRunning() ? 1 : 0);
+                 BufferedUDP::taskRunning() ? 1 : 0, (unsigned long)BufferedUDP::txFailCount());
         s += buf;
     }
     {
@@ -1642,6 +1694,7 @@ void handleDiag() {
         s += buf;
     }
     s += "\n";
+    noCacheHeaders();
     server.send(200, "text/plain", s);
 }
 
@@ -1654,6 +1707,7 @@ void handleDiagReset() {
     UsbMidi::resetDiag();
     MidiTask::resetStats();
     BootGuard::resetLoopStats();
+    noCacheHeaders();
     server.send(200, "text/plain", "ok\n");
 }
 
@@ -1661,6 +1715,7 @@ void handleResetPost() {
     if (!authOk()) return server.requestAuthentication();
     if (refuseCrossOrigin()) return;
     Serial.println("[web] factory reset requested");
+    noCacheHeaders();
     server.send(200, "text/html",
                 "<meta http-equiv='refresh' content='10;url=/'>Settings erased. Rebooting...");
     Config::wipeAll();
@@ -1786,8 +1841,14 @@ size_t dlFillText(char* p, size_t room) {
             break;
         }
         if (lost) {
-            used += snprintf(p + used, room - used, "... %llu records lost\n",
-                             (unsigned long long)lost);
+            // Clamp to the requested [s_next, s_end) range so records past
+            // s_end are never counted as lost from this download.
+            const uint64_t avail = dl::s_end - dl::s_next;
+            const uint64_t shownLost = lost < avail ? lost : avail;
+            if (shownLost) {
+                used += snprintf(p + used, room - used, "... %llu records lost\n",
+                                 (unsigned long long)shownLost);
+            }
         }
         const uint64_t first = after - got;
         for (size_t i = 0; i < got && first + i < dl::s_end; i++) {
@@ -1910,7 +1971,7 @@ void dlStart(bool text, uint64_t from, uint64_t end) {
     dl::s_client = server.client();
     dl::s_fd = dl::s_client.fd();
     dl::s_off = 0;
-    dl::s_len = n < (int)sizeof(dl::s_buf) ? n : sizeof(dl::s_buf) - 1;
+    dl::s_len = n < 0 ? 0 : (n < (int)sizeof(dl::s_buf) ? (size_t)n : sizeof(dl::s_buf) - 1);
     dl::s_text = text;
     dl::s_fileHeader = !text;
     dl::s_last = false;

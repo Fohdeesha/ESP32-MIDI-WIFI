@@ -60,6 +60,24 @@ datagram -- the parsers treated the socket as a byte stream: whatever a
 seqwrap -- the sequence-number checks promoted uint16 to int, so every
   sequence wrap (each 65536 packets) logged a phantom ReceivedPacketsDropped
   (-65536) or SendPacketsDropped exception.
+
+cmd-bounds -- decodeTime() checked buffer.size() < 1 instead of
+  consumed < buffer.size(), reading past the datagram on a trailing delta-time
+  continuation byte; and decodeMIDICommandSection() subtracted consumed from
+  uint16_t midiCommandLength without checking for underflow, letting a
+  malformed packet parse the recovery journal as live MIDI.
+
+parser-oob -- AppleMIDI_Parser.h indexed buffer[i] after looping until
+  i == buffer.size() (1 byte past the datagram) instead of buffer[i - 1].
+
+reject-token -- ReceivedInvitationRejected() matched on ssrc, which is still 0
+  for an unaccepted outgoing invite, so peer NO rejections were ignored.
+
+data-invite-kind, send-connected, erase-reverse, ssrc-rng -- ReceivedDataInvitation
+  unconditionally overwrote kind = Listener (even on an Initiator);
+  writeRtpMidiToAllParticipants() sent MIDI to half-open participants;
+  participants.erase(i) inside forward loops skipped the next participant; and
+  random(1, INT32_MAX) * 2 overflowed signed 32-bit long (UB) with weak seeding.
 """
 
 import os
@@ -68,7 +86,7 @@ import sys
 
 Import("env")  # noqa: F821  (injected by PlatformIO/SCons)
 
-PATCHSET = 2
+PATCHSET = 3
 
 LIB = os.path.join(
     env.subst("$PROJECT_LIBDEPS_DIR"),  # noqa: F821
@@ -141,7 +159,37 @@ PATCHES = [
 #endif
         return;
 """,
-        """    // [patched:reinvite v1] A repeated IN from a participant already in
+        """    // [patched:reinvite v2] A repeated IN from a participant already in
+    // the list means our OK never arrived: answer it again (ignoring it left
+    // the peer unable to finish the handshake). Require the same source IP so
+    // another host cannot hijack a live session by guessing/reusing its SSRC.
+#ifndef ONE_PARTICIPANT
+    if (auto pKnown = getParticipantBySSRC(invitation.ssrc))
+    {
+        if (pKnown->kind == Listener
+        &&  pKnown->remoteIP == controlPort.remoteIP())
+        {
+            pKnown->remotePort = controlPort.remotePort();
+            pKnown->lastSyncExchangeTime = now;
+#ifdef USE_EXT_CALLBACKS
+            pKnown->firstMessageReceived = true;
+#endif
+#ifdef KEEP_SESSION_NAME
+            strncpy(pKnown->sessionName, invitation.sessionName, Settings::MaxSessionNameLen);
+            pKnown->sessionName[Settings::MaxSessionNameLen] = '\\0';
+            strncpy(invitation.sessionName, localName, Settings::MaxSessionNameLen);
+            invitation.sessionName[Settings::MaxSessionNameLen] = '\\0';
+#endif
+            writeInvitation(controlPort, pKnown->remoteIP, pKnown->remotePort, invitation, amInvitationAccepted);
+        }
+        return;
+    }
+#else
+    if (participant.ssrc == invitation.ssrc)
+        return;
+#endif
+""",
+        legacy=("""    // [patched:reinvite v1] A repeated IN from a participant already in
     // the list means our OK never arrived: answer it again (ignoring it left
     // the peer unable to finish the handshake).
 #ifndef ONE_PARTICIPANT
@@ -169,7 +217,7 @@ PATCHES = [
     if (participant.ssrc == invitation.ssrc)
         return;
 #endif
-""",
+""",),
     ),
     Patch(
         "name-nul",
@@ -393,6 +441,344 @@ PATCHES = [
     }
 """,
     ),
+    Patch(
+        "cmd-bounds",
+        "rtpMIDI_Parser_CommandSection.hpp",
+        """            auto retVal = decodeTime(buffer, consumed);
+            if (retVal != parserReturn::Processed) return retVal;
+
+            midiCommandLength -= consumed;
+            while (consumed--)
+                buffer.pop_front();
+        }
+
+        if (midiCommandLength > 0)
+        {
+            cmdCount++;
+
+            size_t consumed = 0;
+            auto retVal = decodeMidi(buffer, runningstatus, consumed);
+            if (retVal == parserReturn::NotEnoughData) {
+                cmdCount = 0; // avoid first command again
+                return retVal;
+            }
+
+            midiCommandLength -= consumed;
+            while (consumed--)
+                buffer.pop_front();
+        }
+""",
+        """            auto retVal = decodeTime(buffer, consumed);
+            if (retVal != parserReturn::Processed) return retVal;
+            // [patched:cmd-bounds v1] prevent uint16_t underflow on malformed lengths
+            if (consumed > midiCommandLength) return parserReturn::UnexpectedMidiData;
+
+            midiCommandLength -= consumed;
+            while (consumed--)
+                buffer.pop_front();
+        }
+
+        if (midiCommandLength > 0)
+        {
+            cmdCount++;
+
+            size_t consumed = 0;
+            auto retVal = decodeMidi(buffer, runningstatus, consumed);
+            if (retVal == parserReturn::NotEnoughData) {
+                cmdCount = 0; // avoid first command again
+                return retVal;
+            }
+            if (retVal != parserReturn::Processed || consumed > midiCommandLength)
+                return parserReturn::UnexpectedMidiData;
+
+            midiCommandLength -= consumed;
+            while (consumed--)
+                buffer.pop_front();
+        }
+""",
+    ),
+    Patch(
+        "time-bounds",
+        "rtpMIDI_Parser_CommandSection.hpp",
+        """    for (uint8_t j = 0; j < 4; j++)
+    {
+        if (buffer.size() < 1)
+            return parserReturn::NotEnoughData;
+
+        uint8_t octet = buffer[consumed];
+""",
+        """    for (uint8_t j = 0; j < 4; j++)
+    {
+        // [patched:time-bounds v1] check consumed against buffer size, not < 1
+        if (consumed >= buffer.size())
+            return parserReturn::NotEnoughData;
+
+        uint8_t octet = buffer[consumed];
+""",
+    ),
+    Patch(
+        "running-status-err",
+        "rtpMIDI_Parser_CommandSection.hpp",
+        """        /* if we have no running status yet -> error */
+        if (((runningstatus)&RTP_MIDI_COMMAND_STATUS_FLAG) == 0)
+        {
+            return parserReturn::Processed;
+        }
+""",
+        """        /* if we have no running status yet -> error */
+        if (((runningstatus)&RTP_MIDI_COMMAND_STATUS_FLAG) == 0)
+        {
+            return parserReturn::UnexpectedMidiData;  // [patched:running-status-err v1]
+        }
+""",
+    ),
+    Patch(
+        "midi-len-check-ch",
+        "rtpMIDI_Parser_CommandSection.hpp",
+        """        if (buffer.size() < consumed) {
+            return parserReturn::NotEnoughData;
+        }
+
+        session->StartReceivedMidi();
+        for (size_t j = 0; j < consumed; j++)
+            session->ReceivedMidi(buffer[j]);
+""",
+        """        if (buffer.size() < consumed) {
+            return parserReturn::NotEnoughData;
+        }
+        // [patched:midi-len-check-ch v1] do not emit bytes past the command section
+        if (consumed > midiCommandLength) {
+            return parserReturn::UnexpectedMidiData;
+        }
+
+        session->StartReceivedMidi();
+        for (size_t j = 0; j < consumed; j++)
+            session->ReceivedMidi(buffer[j]);
+""",
+    ),
+    Patch(
+        "midi-len-check-sys",
+        "rtpMIDI_Parser_CommandSection.hpp",
+        """    if (buffer.size() < consumed)
+        return parserReturn::NotEnoughData;
+
+    session->StartReceivedMidi();
+    for (size_t j = 0; j < consumed; j++)
+        session->ReceivedMidi(buffer[j]);
+""",
+        """    if (buffer.size() < consumed)
+        return parserReturn::NotEnoughData;
+    // [patched:midi-len-check-sys v1] do not emit bytes past the command section
+    if (consumed > midiCommandLength)
+        return parserReturn::UnexpectedMidiData;
+
+    session->StartReceivedMidi();
+    for (size_t j = 0; j < consumed; j++)
+        session->ReceivedMidi(buffer[j]);
+""",
+    ),
+    Patch(
+        "sysex-len-bound",
+        "rtpMIDI_Parser_CommandSection.hpp",
+        """    size_t i = 1; // 0 = start of SysEx, so we can start with 1
+    while (i < buffer.size())
+""",
+        """    size_t i = 1; // 0 = start of SysEx, so we can start with 1
+    // [patched:sysex-len-bound v1] stop at midiCommandLength so journal bytes are not scanned
+    while (i < buffer.size() && i < midiCommandLength)
+""",
+    ),
+    Patch(
+        "parser-oob-in",
+        "AppleMIDI_Parser.h",
+        """            if (i > minimumLen)
+                if (i == buffer.size() && buffer[i] != 0x00)
+                    retVal = parserReturn::SessionNameVeryLong;
+
+            while (i--)
+                buffer.pop_front(); // consume all the bytes that made up this message
+
+			session->ReceivedInvitation(invitation, portType);
+""",
+        """            if (i > minimumLen)
+                if (i == buffer.size() && buffer[i - 1] != 0x00)  // [patched:parser-oob-in v1]
+                    retVal = parserReturn::SessionNameVeryLong;
+
+            while (i--)
+                buffer.pop_front(); // consume all the bytes that made up this message
+
+			session->ReceivedInvitation(invitation, portType);
+""",
+    ),
+    Patch(
+        "parser-oob-ok",
+        "AppleMIDI_Parser.h",
+        """            if (i > minimumLen)
+                if (i == buffer.size() && buffer[i] != 0x00)
+                    retVal = parserReturn::SessionNameVeryLong;
+
+            while (i--)
+                buffer.pop_front(); // consume all the bytes that made up this message
+
+            session->ReceivedInvitationAccepted(invitationAccepted, portType);
+""",
+        """            if (i > minimumLen)
+                if (i == buffer.size() && buffer[i - 1] != 0x00)  // [patched:parser-oob-ok v1]
+                    retVal = parserReturn::SessionNameVeryLong;
+
+            while (i--)
+                buffer.pop_front(); // consume all the bytes that made up this message
+
+            session->ReceivedInvitationAccepted(invitationAccepted, portType);
+""",
+    ),
+    Patch(
+        "data-invite-kind",
+        "AppleMIDI.hpp",
+        """    writeInvitation(dataPort, pParticipant->remoteIP, pParticipant->remotePort + 1, invitation, amInvitationAccepted);
+
+    pParticipant->kind = Listener;
+    
+    // Inform that we have an established connection
+""",
+        """    // [patched:data-invite-kind v1] Do not let a stray data-port IN flip an
+    // Initiator session into a Listener or hijack another IP's slot.
+    if (pParticipant->kind != Listener || pParticipant->remoteIP != dataPort.remoteIP())
+        return;
+
+    writeInvitation(dataPort, pParticipant->remoteIP, pParticipant->remotePort + 1, invitation, amInvitationAccepted);
+
+#ifdef APPLEMIDI_INITIATOR
+    pParticipant->invitationStatus = Connected;
+#endif
+    
+    // Inform that we have an established connection
+""",
+    ),
+    Patch(
+        "reject-token",
+        "AppleMIDI.hpp",
+        """void AppleMIDISession<UdpClass, Settings, Platform>::ReceivedInvitationRejected(AppleMIDI_InvitationRejected_t & invitationRejected)
+{
+    for (auto i = 0; i < participants.size(); i++)
+    {
+        if (invitationRejected.ssrc == participants[i].ssrc)
+        {
+#ifndef ONE_PARTICIPANT
+            participants.erase(i);
+#else
+            participant.ssrc = 0;
+#endif
+            return;
+        }
+    }
+}
+""",
+        """void AppleMIDISession<UdpClass, Settings, Platform>::ReceivedInvitationRejected(AppleMIDI_InvitationRejected_t & invitationRejected)
+{
+    // [patched:reject-token v1] An unaccepted outgoing invite has ssrc == 0,
+    // so match by initiatorToken first (and fall back to non-zero ssrc).
+    for (size_t i = 0; i < participants.size(); i++)
+    {
+        if (invitationRejected.initiatorToken == participants[i].initiatorToken
+        ||  (participants[i].ssrc != 0 && invitationRejected.ssrc == participants[i].ssrc))
+        {
+#ifndef ONE_PARTICIPANT
+            participants.erase(i);
+#else
+            participant.ssrc = 0;
+#endif
+            return;
+        }
+    }
+}
+""",
+    ),
+    Patch(
+        "send-connected",
+        "AppleMIDI.hpp",
+        """#ifndef ONE_PARTICIPANT
+    for (size_t i = 0; i < participants.size(); i++)
+    {
+        auto pParticipant = &participants[i];
+        
+        writeRtpMidiBuffer(pParticipant);
+    }
+""",
+        """#ifndef ONE_PARTICIPANT
+    for (size_t i = 0; i < participants.size(); i++)
+    {
+        auto pParticipant = &participants[i];
+#ifdef APPLEMIDI_INITIATOR
+        // [patched:send-connected v1] skip half-open participants still handshaking
+        if (pParticipant->invitationStatus != Connected)
+            continue;
+#endif
+        writeRtpMidiBuffer(pParticipant);
+    }
+""",
+    ),
+    Patch(
+        "sync-reverse",
+        "AppleMIDI.hpp",
+        """void AppleMIDISession<UdpClass, Settings, Platform>::manageSynchronization()
+{
+#ifndef ONE_PARTICIPANT
+    for (size_t i = 0; i < participants.size(); i++)
+#endif
+""",
+        """void AppleMIDISession<UdpClass, Settings, Platform>::manageSynchronization()
+{
+#ifndef ONE_PARTICIPANT
+    // [patched:sync-reverse v1] iterate backwards so erase(i) cannot skip the next entry
+    for (size_t i = participants.size(); i-- > 0; )
+#endif
+""",
+    ),
+    Patch(
+        "invites-reverse",
+        "AppleMIDI.hpp",
+        """void AppleMIDISession<UdpClass, Settings, Platform>::manageSessionInvites()
+{
+#ifndef ONE_PARTICIPANT
+    for (auto i = 0; i < participants.size(); i++)
+#endif
+""",
+        """void AppleMIDISession<UdpClass, Settings, Platform>::manageSessionInvites()
+{
+#ifndef ONE_PARTICIPANT
+    // [patched:invites-reverse v1] iterate backwards so erase(i) cannot skip the next entry
+    for (size_t i = participants.size(); i-- > 0; )
+#endif
+""",
+    ),
+    Patch(
+        "ssrc-rng",
+        "AppleMIDI.h",
+        """        // NOTE: Arduino random only goes to INT32_MAX (not UINT32_MAX)
+        this->ssrc = random(1, INT32_MAX) * 2;
+""",
+        """        // [patched:ssrc-rng v1] avoid signed 32-bit overflow UB and weak millis() seed
+#if defined(ESP32)
+        this->ssrc = esp_random() | 1u;
+#else
+        this->ssrc = (uint32_t)random(1, INT32_MAX) * 2u;
+#endif
+""",
+    ),
+    Patch(
+        "token-rng",
+        "AppleMIDI.hpp",
+        """    participant.initiatorToken = random(1, INT32_MAX) * 2;
+""",
+        """    // [patched:token-rng v1] avoid signed 32-bit overflow UB
+#if defined(ESP32)
+    participant.initiatorToken = esp_random() | 1u;
+#else
+    participant.initiatorToken = (uint32_t)random(1, INT32_MAX) * 2u;
+#endif
+""",
+    ),
 ]
 
 
@@ -415,15 +801,15 @@ def fail(msg):
 def apply_patch(src, patch, path):
     if len(block_regex(patch.new).findall(src)) == 1:
         return src, False  # already applied
-    if patch.tag_prefix in src:
-        fail(
-            "%s carries a different version of patch '%s' -- a stale patched\n"
-            "copy. Delete .pio/libdeps and rebuild." % (path, patch.name)
-        )
     matches = list(block_regex(patch.old).finditer(src))
     for legacy in patch.legacy:
         matches += list(block_regex(legacy).finditer(src))
     if len(matches) != 1:
+        if patch.tag_prefix in src:
+            fail(
+                "%s carries a different version of patch '%s' -- a stale patched\n"
+                "copy. Delete .pio/libdeps and rebuild." % (path, patch.name)
+            )
         fail(
             "patch '%s': expected exactly one match of its source block in\n"
             "  %s\nfound %d. The library changed -- re-check the patch before\n"

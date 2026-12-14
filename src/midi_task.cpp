@@ -1,6 +1,7 @@
 #include "midi_task.h"
 
 #include <Arduino.h>
+#include <atomic>
 #include <esp_task_wdt.h>
 
 #include "buffered_udp.h"
@@ -32,7 +33,7 @@ uint32_t s_published = 0;
 uint32_t s_lastSnapMs = 0;
 
 // Timing window, written by the task only. resetStats() just asks.
-volatile bool s_resetReq = false;
+std::atomic<bool> s_resetReq{false};
 uint32_t s_passMaxUs = 0;
 uint64_t s_passSumUs = 0;
 uint64_t s_passes = 0;  // at up to ~2 kHz, 32 bits would wrap within a month
@@ -50,7 +51,7 @@ uint32_t s_rtpMsgsMax = 0;
 uint32_t s_passMaxAtMs = 0;
 
 void applyReset(uint32_t nowMs) {
-    s_resetReq = false;
+    s_resetReq.store(false, std::memory_order_relaxed);
     s_passMaxUs = 0;
     s_passSumUs = 0;
     s_passes = 0;
@@ -106,6 +107,11 @@ void publishSnapshot(uint32_t nowMs) {
 }
 
 void run(void*) {
+    // Register for wakeups before the first pass so USB and BufferedUDP see
+    // this handle before RtpMidi::begin() starts udp_rx.
+    TaskHandle_t self = xTaskGetCurrentTaskHandle();
+    UsbMidi::setRxNotify(self);
+    BufferedUDP::setNotify(self);
     // A hung MIDI task panics into a TASK_WDT reset, which BootGuard counts.
     esp_task_wdt_add(nullptr);
     sampleStack(millis());  // so the first snapshot already has a figure
@@ -133,7 +139,7 @@ void run(void*) {
         const bool usbWake = woke && !netWake;
         const uint32_t startUs = micros();
         esp_task_wdt_reset();
-        if (s_resetReq) applyReset(millis());
+        if (s_resetReq.load(std::memory_order_relaxed)) applyReset(millis());
 
         // AppleMIDI needs live sockets, so the session starts on first connect.
         if (!RtpMidi::isStarted() && WifiNet::isConnected()) RtpMidi::begin();
@@ -189,8 +195,6 @@ void MidiTask::begin() {
         Serial.println("[midi] task create failed -- nothing will be bridged");
         return;
     }
-    UsbMidi::setRxNotify(s_task);
-    BufferedUDP::setNotify(s_task);
 }
 
 void MidiTask::snapshot(Snapshot& out) {
@@ -200,5 +204,5 @@ void MidiTask::snapshot(Snapshot& out) {
 }
 
 void MidiTask::resetStats() {
-    s_resetReq = true;
+    s_resetReq.store(true, std::memory_order_relaxed);
 }

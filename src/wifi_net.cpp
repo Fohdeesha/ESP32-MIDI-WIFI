@@ -2,9 +2,11 @@
 
 #include <ESPmDNS.h>
 #include <WiFi.h>
+#include <atomic>
 #include <esp_system.h>
 #include <esp_wifi.h>
 
+#include "log_queue.h"
 #include "recorder.h"
 
 namespace {
@@ -13,10 +15,11 @@ bool mdnsUp = false;
 bool apActive = false;          // loop task only (see tick())
 bool staticApplied = false;
 String s_ssid;                  // for the reconnect kick (empty = unconfigured)
+uint8_t s_txPower = Config::TX_POWER_DEFAULT;
 // Station link state, written by the WiFi event task: up from GOT_IP until a
 // disconnect or LOST_IP. Not WiFi.status(): the core leaves that reading
 // WL_CONNECTED across an AUTH_EXPIRE disconnect.
-volatile bool s_staUp = false;
+std::atomic<bool> s_staUp{false};
 bool s_wasUp = false;           // loop task: the state tick() last acted on
 
 // ── WiFi health diagnostics (1.7.0) ─────────────────────────────────────────
@@ -39,12 +42,12 @@ WifiEv s_evRing[EV_RING];
 // at 255 until 1.7.2 -- after which every new event overwrote one slot and
 // the log froze, oldest-first order broken, just when an unstable link had
 // produced the most history worth reading.
-uint32_t s_evCount = 0;
-uint32_t s_discCount = 0;
+std::atomic<uint32_t> s_evCount{0};
+std::atomic<uint32_t> s_discCount{0};
 uint32_t s_kickCount = 0;
-uint8_t s_lastReason = 0;
-int8_t s_lastRssi = 0;          // refreshed while connected (RSSI reads garbage
-                                // once the link is gone, so keep the last good one)
+std::atomic<uint8_t> s_lastReason{0};
+std::atomic<int8_t> s_lastRssi{0};  // refreshed while connected (RSSI reads garbage
+                                    // once the link is gone, so keep the last good one)
 uint32_t s_lastRssiMs = 0;
 uint32_t s_lastKickMs = 0;
 uint32_t s_disconnectedSinceMs = 0;  // loop task; 0 = not currently disconnected
@@ -62,9 +65,9 @@ constexpr uint32_t RETRY_FIRST_MS = 250;
 constexpr uint32_t RETRY_MAX_MS = 4000;
 constexpr uint32_t RETRY_MAX_PORTAL_MS = 15000;
 constexpr uint32_t RETRY_RESET_MS = 10000;
-volatile uint32_t s_failEvents = 0;  // event task: disconnects that want a retry
-uint32_t s_failSeen = 0;             // loop task from here down
-uint32_t s_retryDelayMs = 0;         // 0 = the next retry is the first
+std::atomic<uint32_t> s_failEvents{0};  // event task: disconnects that want a retry
+uint32_t s_failSeen = 0;                // loop task from here down
+uint32_t s_retryDelayMs = 0;            // 0 = the next retry is the first
 uint32_t s_retryAtMs = 0;
 bool s_retryPending = false;
 uint32_t s_retryCount = 0;
@@ -77,10 +80,12 @@ void recordWifi(uint8_t what, uint8_t reason, int8_t rssi) {
 }
 
 void recordEv(uint8_t kind, uint8_t reason) {
-    const WifiEv e = {(uint32_t)(millis() / 1000), kind, reason, s_lastRssi};
+    const WifiEv e = {(uint32_t)(millis() / 1000), kind, reason,
+                      s_lastRssi.load(std::memory_order_relaxed)};
     portENTER_CRITICAL(&s_evMux);
-    s_evRing[s_evCount % EV_RING] = e;
-    s_evCount++;
+    const uint32_t n = s_evCount.load(std::memory_order_relaxed);
+    s_evRing[n % EV_RING] = e;
+    s_evCount.store(n + 1, std::memory_order_relaxed);
     portEXIT_CRITICAL(&s_evMux);
 }
 
@@ -133,9 +138,14 @@ void startPortal() {
     if (apActive) return;
     apActive = true;
     WiFi.mode(WIFI_AP_STA);  // keep retrying the station side if configured
+    // Apply the configured TX power cap on AP startup too: on boards with a
+    // weak 3.3 V regulator, booting into the setup AP at default 19.5 dBm can
+    // brown out during recovery.
+    WiFi.setTxPower((wifi_power_t)s_txPower);
     WiFi.softAP(AP_SSID, AP_PASSWORD);
-    Serial.printf("[net] setup AP \"%s\" up at %s\n",
-                  AP_SSID, WiFi.softAPIP().toString().c_str());
+    WiFi.setTxPower((wifi_power_t)s_txPower);
+    Serial.printf("[net] setup AP \"%s\" up at %s (TX %.1f dBm)\n",
+                  AP_SSID, WiFi.softAPIP().toString().c_str(), s_txPower / 4.0);
 }
 
 void closePortal() {
@@ -143,6 +153,7 @@ void closePortal() {
     Serial.println("[net] station up, closing setup AP");
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_STA);
+    WiFi.setTxPower((wifi_power_t)s_txPower);
     apActive = false;
 }
 
@@ -203,18 +214,20 @@ bool applyStaticIp(const Config::Values& cfg) {
 // opened just after the station came up then stayed up while connected.
 void onWifiEvent(WiFiEvent_t event, arduino_event_info_t info) {
     switch (event) {
-        case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-            s_lastRssi = WiFi.RSSI();
-            s_staUp = true;
+        case ARDUINO_EVENT_WIFI_STA_GOT_IP: {
+            const int8_t rssi = (int8_t)WiFi.RSSI();
+            s_lastRssi.store(rssi, std::memory_order_relaxed);
+            s_staUp.store(true, std::memory_order_relaxed);
             recordEv(1, 0);
-            recordWifi(Recorder::WIFI_GOT_IP, 0, s_lastRssi);
-            Serial.printf("[net] connected, IP %s (RSSI %d dBm, TX %.1f dBm)\n",
-                          WiFi.localIP().toString().c_str(), WiFi.RSSI(),
-                          Config::get().txPower / 4.0);
+            recordWifi(Recorder::WIFI_GOT_IP, 0, rssi);
+            const IPAddress ip = WiFi.localIP();
+            LogQueue::printf("[net] connected, IP %u.%u.%u.%u (RSSI %d dBm, TX %.1f dBm)",
+                             ip[0], ip[1], ip[2], ip[3], (int)rssi, s_txPower / 4.0);
             break;
+        }
         case ARDUINO_EVENT_WIFI_STA_LOST_IP:
-            s_staUp = false;
-            recordWifi(Recorder::WIFI_LOST_IP, 0, s_lastRssi);
+            s_staUp.store(false, std::memory_order_relaxed);
+            recordWifi(Recorder::WIFI_LOST_IP, 0, s_lastRssi.load(std::memory_order_relaxed));
             break;
         case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
             // The reason code is the single most diagnostic byte a dropout
@@ -222,20 +235,28 @@ void onWifiEvent(WiFiEvent_t event, arduino_event_info_t info) {
             // the AP vanished or changed channel, AUTH_/ASSOC_FAIL = AP-side
             // refusal. Log it, count it, remember it.
             const uint8_t r = info.wifi_sta_disconnected.reason;
-            const bool wasUp = s_staUp;
-            s_staUp = false;
-            s_discCount++;
-            s_lastReason = r;
+            const bool wasUp = s_staUp.exchange(false, std::memory_order_relaxed);
+            const uint32_t discs = s_discCount.fetch_add(1, std::memory_order_relaxed) + 1;
+            s_lastReason.store(r, std::memory_order_relaxed);
             // ASSOC_LEAVE is this station's own disconnect (the reconnect kick,
             // the core's one-off retry at boot), not a failure to act on.
-            if (r != WIFI_REASON_ASSOC_LEAVE) s_failEvents++;
+            if (r != WIFI_REASON_ASSOC_LEAVE) {
+                s_failEvents.fetch_add(1, std::memory_order_relaxed);
+            }
+            const int8_t rssi = s_lastRssi.load(std::memory_order_relaxed);
             recordEv(0, r);
-            recordWifi(Recorder::WIFI_DISCONNECTED, r, s_lastRssi);
+            recordWifi(Recorder::WIFI_DISCONNECTED, r, rssi);
             // A link that was up and went down, not a failed attempt to join
             // or this station's own leave: worth freezing the recorder for.
             if (wasUp && r != WIFI_REASON_ASSOC_LEAVE) Recorder::trigger(Recorder::TRIG_WIFI);
-            Serial.printf("[net] station DISCONNECTED, reason %s (disconnect #%lu, last RSSI %d dBm)\n",
-                          reasonLabel(r).c_str(), (unsigned long)s_discCount, s_lastRssi);
+            const char* rname = reasonName(r);
+            if (rname) {
+                LogQueue::printf("[net] station DISCONNECTED, reason %s (%u) (#%lu, RSSI %d dBm)",
+                                 rname, (unsigned)r, (unsigned long)discs, (int)rssi);
+            } else {
+                LogQueue::printf("[net] station DISCONNECTED, reason %u (#%lu, RSSI %d dBm)",
+                                 (unsigned)r, (unsigned long)discs, (int)rssi);
+            }
             break;
         }
         default:
@@ -247,6 +268,7 @@ void onWifiEvent(WiFiEvent_t event, arduino_event_info_t info) {
 void WifiNet::begin(const Config::Values& cfg, const char* hostname) {
     s_hostname = hostname;
     s_ssid = cfg.wifiSsid;
+    s_txPower = cfg.txPower;
     Serial.printf("[net] reset reason: %s\n", WifiNet::resetReasonName());
     if (!cfg.wifiSsid.length()) {
         Serial.println("[net] no WiFi configured -- starting setup portal");
@@ -264,15 +286,15 @@ void WifiNet::begin(const Config::Values& cfg, const char* hostname) {
     // sags under transmit current that is what broke the link -- see config.h).
     // Set BEFORE begin() (1.5.4): some IDF versions re-apply the default power
     // during association, which would silently undo a post-begin() call.
-    WiFi.setTxPower((wifi_power_t)cfg.txPower);
+    WiFi.setTxPower((wifi_power_t)s_txPower);
     WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
     Serial.printf("[net] connecting to \"%s\" (TX %.1f dBm)...\n",
-                  cfg.wifiSsid.c_str(), cfg.txPower / 4.0);
+                  cfg.wifiSsid.c_str(), s_txPower / 4.0);
 }
 
 void WifiNet::tick() {
     const uint32_t now = millis();
-    const bool up = s_staUp;
+    const bool up = s_staUp.load(std::memory_order_relaxed);
     if (up != s_wasUp) {
         s_wasUp = up;
         if (up) {
@@ -290,16 +312,20 @@ void WifiNet::tick() {
         // gone, WiFi.RSSI() no longer means anything.
         if (now - s_lastRssiMs > 2000) {
             s_lastRssiMs = now;
-            s_lastRssi = WiFi.RSSI();
-            recordWifi(Recorder::WIFI_RSSI, 0, s_lastRssi);
+            const int8_t rssi = (int8_t)WiFi.RSSI();
+            s_lastRssi.store(rssi, std::memory_order_relaxed);
+            recordWifi(Recorder::WIFI_RSSI, 0, rssi);
         }
         return;
     }
     if (!s_ssid.length()) return;  // unconfigured: the portal is all there is
-    if (!s_disconnectedSinceMs) s_disconnectedSinceMs = now ? now : 1;
+    if (!s_disconnectedSinceMs) {
+        s_disconnectedSinceMs = now ? now : 1;
+        s_lastKickMs = now;
+    }
     const uint32_t down = now - s_disconnectedSinceMs;
     // Every failed attempt, the drop itself included, books the next one.
-    const uint32_t fails = s_failEvents;
+    const uint32_t fails = s_failEvents.load(std::memory_order_relaxed);
     if (fails != s_failSeen) {
         s_failSeen = fails;
         scheduleRetry(now);
@@ -307,19 +333,20 @@ void WifiNet::tick() {
     if (s_retryPending && (int32_t)(now - s_retryAtMs) >= 0) {
         s_retryPending = false;
         s_retryCount++;
-        recordWifi(Recorder::WIFI_RETRY, 0, s_lastRssi);
+        s_lastKickMs = now;
+        recordWifi(Recorder::WIFI_RETRY, 0, s_lastRssi.load(std::memory_order_relaxed));
         if (esp_wifi_connect() != ESP_OK) scheduleRetry(now);
     }
-    // RECONNECT KICK (1.7.0): the safety net under the retries above, for an
-    // attempt that never reports back. Auto-reconnect was observed wedged for
-    // minutes, so after 15 s down a fresh association is forced, and again
-    // every 15 s until the link is back. Composes with the setup-AP fallback
-    // below (AP_STA keeps retrying the station side).
-    if (down > 15000 && now - s_lastKickMs > 15000) {
+    // RECONNECT KICK (1.7.0): safety net for an attempt that never reports
+    // back. Never fires while a paced retry is already booked; while the setup
+    // AP is active, wait 60 s of silence (paced retries refresh s_lastKickMs
+    // every 15 s, so this only trips if an attempt genuinely wedges).
+    const uint32_t kickGap = apActive ? 60000 : 15000;
+    if (!s_retryPending && down > kickGap && now - s_lastKickMs > kickGap) {
         s_lastKickMs = now;
         s_kickCount++;
         recordEv(2, 0);
-        recordWifi(Recorder::WIFI_KICK, 0, s_lastRssi);
+        recordWifi(Recorder::WIFI_KICK, 0, s_lastRssi.load(std::memory_order_relaxed));
         Serial.printf("[net] still disconnected -- forcing reconnect (kick #%lu)\n",
                       (unsigned long)s_kickCount);
         WiFi.reconnect();
@@ -336,7 +363,7 @@ void WifiNet::tick() {
 }
 
 bool WifiNet::isConnected() {
-    return s_staUp;
+    return s_staUp.load(std::memory_order_relaxed);
 }
 
 bool WifiNet::portalActive() {
@@ -351,7 +378,7 @@ bool WifiNet::usingStaticIp() {
     return staticApplied;
 }
 
-uint32_t WifiNet::disconnectCount() { return s_discCount; }
+uint32_t WifiNet::disconnectCount() { return s_discCount.load(std::memory_order_relaxed); }
 uint32_t WifiNet::reconnectKicks() { return s_kickCount; }
 
 const char* WifiNet::resetReasonName() {
@@ -370,25 +397,27 @@ const char* WifiNet::resetReasonName() {
 }
 
 void WifiNet::appendDiag(String& s) {
+    const uint32_t discs = s_discCount.load(std::memory_order_relaxed);
+    const uint8_t reason = s_lastReason.load(std::memory_order_relaxed);
     s += "disconnects=";
-    s += String(s_discCount);
+    s += String(discs);
     s += " retries=";
     s += String(s_retryCount);
     s += " kicks=";
     s += String(s_kickCount);
     s += " last_reason=";
-    s += s_discCount ? reasonLabel(s_lastReason) : String("-");
+    s += discs ? reasonLabel(reason) : String("-");
     s += " reset=";
     s += resetReasonName();
     s += " txpwr_dbm=";
-    s += String(Config::get().txPower / 4.0, 1);
+    s += String(s_txPower / 4.0, 1);
 }
 
 String WifiNet::eventLog() {
     WifiEv ring[EV_RING];
     portENTER_CRITICAL(&s_evMux);
     memcpy(ring, s_evRing, sizeof(ring));
-    const uint32_t count = s_evCount;
+    const uint32_t count = s_evCount.load(std::memory_order_relaxed);
     portEXIT_CRITICAL(&s_evMux);
     String out;
     const uint32_t n = count < EV_RING ? count : EV_RING;
@@ -408,7 +437,7 @@ String WifiNet::eventLog() {
 }
 
 uint32_t WifiNet::eventCount() {
-    return s_evCount;  // an aligned 32-bit read: no lock needed
+    return s_evCount.load(std::memory_order_relaxed);
 }
 
 String WifiNet::reasonText(uint8_t reason) {

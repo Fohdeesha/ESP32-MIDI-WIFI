@@ -1,6 +1,7 @@
 #include "buffered_udp.h"
 
 #include <Arduino.h>
+#include <atomic>
 #include <esp_heap_caps.h>
 #include <fcntl.h>
 #include <lwip/sockets.h>
@@ -22,20 +23,24 @@ constexpr BaseType_t RX_CORE = 0;        // where both of those run
 // port just after the control port, whose begin() starts this task.
 constexpr int SELECT_TIMEOUT_MS = 10;
 
-// Guards s_open, s_pumping and every queue's head_/count_. Held only for a
-// few loads and stores: datagrams are copied outside it.
+// Guards s_open, s_pumping, s_inSelect/s_selectGen and every queue's
+// head_/count_. Held only for a few loads and stores: datagrams are copied
+// outside it.
 portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 BufferedUDP* s_open[MAX_OPEN] = {};
 const BufferedUDP* s_pumping = nullptr;  // the queue the receive task is filling
-TaskHandle_t s_rxTask = nullptr;
+bool s_inSelect = false;                 // rxTask is inside select() on a snapshot of s_open
+uint32_t s_selectGen = 0;                // bumped each time rxTask leaves select()
+std::atomic<TaskHandle_t> s_rxTask{nullptr};
 bool s_rxFailed = false;
-TaskHandle_t volatile s_notify = nullptr;
-volatile bool s_notified = false;  // set before each notification, cleared by takeNotified()
-// Diagnostics: written by whichever task fills the queues, read anywhere.
-volatile uint32_t s_queuedMax = 0;
-volatile uint32_t s_fullCount = 0;
-uint32_t s_slotsEach = 0;
-bool s_inPsram = false;
+std::atomic<TaskHandle_t> s_notify{nullptr};
+std::atomic<bool> s_notified{false};  // set before each notification, cleared by takeNotified()
+// Diagnostics: written by whichever task fills/sends, read anywhere.
+std::atomic<uint32_t> s_queuedMax{0};
+std::atomic<uint32_t> s_fullCount{0};
+std::atomic<uint32_t> s_txFailCount{0};
+std::atomic<uint32_t> s_slotsEach{0};
+std::atomic<bool> s_inPsram{false};
 
 void* allocInternal(size_t n) {
     return heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -63,8 +68,15 @@ uint8_t BufferedUDP::begin(uint16_t port) {
             nSlots_ = SLOTS_INTERNAL;
         }
         if (!slots_) nSlots_ = 0;
-        s_inPsram = nSlots_ == SLOTS_PSRAM;
-        s_slotsEach = nSlots_;
+        if (nSlots_) {
+            const uint32_t prev = s_slotsEach.load(std::memory_order_relaxed);
+            if (!prev || nSlots_ < prev) s_slotsEach.store(nSlots_, std::memory_order_relaxed);
+            if (!prev) {
+                s_inPsram.store(nSlots_ == SLOTS_PSRAM, std::memory_order_relaxed);
+            } else if (nSlots_ != SLOTS_PSRAM) {
+                s_inPsram.store(false, std::memory_order_relaxed);
+            }
+        }
     }
     // The datagram being parsed and the send buffer are touched per byte:
     // internal RAM.
@@ -88,33 +100,49 @@ uint8_t BufferedUDP::begin(uint16_t port) {
     }
     fcntl(fd_, F_SETFL, O_NONBLOCK);
 
+    bool registered = false;
     portENTER_CRITICAL(&s_mux);
     for (auto& p : s_open) {
         if (!p) {
             p = this;
+            registered = true;
             break;
         }
     }
     portEXIT_CRITICAL(&s_mux);
-    if (!s_rxTask && !s_rxFailed &&
-        xTaskCreatePinnedToCore(rxTask, "udp_rx", RX_STACK, nullptr, RX_PRIORITY, &s_rxTask,
-                                RX_CORE) != pdPASS) {
-        s_rxTask = nullptr;
-        s_rxFailed = true;  // the MIDI task polls in parsePacket() instead
+    if (!registered) {
+        close(fd_);
+        fd_ = -1;
+        return 0;
+    }
+    if (!s_rxTask.load(std::memory_order_relaxed) && !s_rxFailed) {
+        TaskHandle_t h = nullptr;
+        if (xTaskCreatePinnedToCore(rxTask, "udp_rx", RX_STACK, nullptr, RX_PRIORITY, &h,
+                                    RX_CORE) == pdPASS) {
+            s_rxTask.store(h, std::memory_order_release);
+        } else {
+            s_rxFailed = true;  // the MIDI task polls in parsePacket() instead
+        }
     }
     return 1;
 }
 
 void BufferedUDP::stop() {
+    uint32_t waitGen = 0;
+    bool waitSelect = false;
     portENTER_CRITICAL(&s_mux);
     for (auto& p : s_open) {
         if (p == this) p = nullptr;
     }
+    waitSelect = s_inSelect;
+    waitGen = s_selectGen;
     portEXIT_CRITICAL(&s_mux);
-    // The receive task may be filling this queue right now: let it finish.
+    // Let rxTask leave any select() or pump() that still holds our fd_ before
+    // closing it (closing an fd in lwIP while another task is in select() on it
+    // can race with fd reuse).
     for (;;) {
         portENTER_CRITICAL(&s_mux);
-        const bool busy = s_pumping == this;
+        const bool busy = (s_pumping == this) || (waitSelect && s_inSelect && s_selectGen == waitGen);
         portEXIT_CRITICAL(&s_mux);
         if (!busy) break;
         vTaskDelay(1);
@@ -149,7 +177,7 @@ bool BufferedUDP::pump(bool& full) {
             full = true;
             int waiting = 0;
             if (lwip_ioctl(fd_, FIONREAD, &waiting) == 0 && waiting > 0) {
-                s_fullCount = s_fullCount + 1;
+                s_fullCount.fetch_add(1, std::memory_order_relaxed);
             }
             return queued;
         }
@@ -167,7 +195,9 @@ bool BufferedUDP::pump(bool& full) {
         portENTER_CRITICAL(&s_mux);
         const uint16_t depth = ++count_;
         portEXIT_CRITICAL(&s_mux);
-        if (depth > s_queuedMax) s_queuedMax = depth;
+        if (depth > s_queuedMax.load(std::memory_order_relaxed)) {
+            s_queuedMax.store(depth, std::memory_order_relaxed);
+        }
         queued = true;
     }
 }
@@ -185,6 +215,7 @@ void BufferedUDP::rxTask(void*) {
                 n++;
             }
         }
+        if (n) s_inSelect = true;
         portEXIT_CRITICAL(&s_mux);
         if (!n) {
             vTaskDelay(pdMS_TO_TICKS(SELECT_TIMEOUT_MS));
@@ -199,6 +230,10 @@ void BufferedUDP::rxTask(void*) {
         }
         timeval tv = {0, SELECT_TIMEOUT_MS * 1000};
         const int ready = select(maxFd + 1, &rd, nullptr, nullptr, &tv);
+        portENTER_CRITICAL(&s_mux);
+        s_inSelect = false;
+        s_selectGen++;
+        portEXIT_CRITICAL(&s_mux);
         if (ready < 0) {
             vTaskDelay(1);  // a socket closed under it: look again
             continue;
@@ -219,9 +254,9 @@ void BufferedUDP::rxTask(void*) {
             s_pumping = nullptr;
             portEXIT_CRITICAL(&s_mux);
         }
-        TaskHandle_t notify = s_notify;
+        TaskHandle_t notify = s_notify.load(std::memory_order_acquire);
         if (queued && notify) {
-            s_notified = true;  // before the notification, so the woken task sees it
+            s_notified.store(true, std::memory_order_release);  // before the notification
             xTaskNotifyGive(notify);
         }
         // A socket stays readable while its queue is full: let the MIDI task
@@ -235,7 +270,7 @@ void BufferedUDP::rxTask(void*) {
 int BufferedUDP::parsePacket() {
     if (curPos_ < curLen_) return 0;  // as WiFiUDP: the current one is not read out yet
     if (!slots_ || !nSlots_ || !cur_) return 0;  // never begun, or out of memory
-    if (!s_rxTask && fd_ >= 0) {
+    if (!s_rxTask.load(std::memory_order_acquire) && fd_ >= 0) {
         bool full = false;
         pump(full);
     }
@@ -272,6 +307,7 @@ int BufferedUDP::read() {
 int BufferedUDP::read(uint8_t* buf, size_t len) {
     size_t n = curLen_ - curPos_;
     if (n > len) n = len;
+    if (n == 0 || !cur_) return 0;
     memcpy(buf, cur_ + curPos_, n);
     curPos_ += n;
     return static_cast<int>(n);
@@ -311,49 +347,62 @@ size_t BufferedUDP::write(uint8_t b) {
 }
 
 size_t BufferedUDP::write(const uint8_t* buf, size_t len) {
-    for (size_t i = 0; i < len; i++) write(buf[i]);
-    return len;
+    size_t written = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (!write(buf[i])) break;
+        written++;
+    }
+    return written;
 }
 
 int BufferedUDP::endPacket() {
+    const size_t len = txLen_;
+    txLen_ = 0;
     if (fd_ < 0 || !tx_) return 0;
     sockaddr_in to = {};
     to.sin_family = AF_INET;
     to.sin_port = htons(txPort_);
     to.sin_addr.s_addr = txIp_;
-    return sendto(fd_, tx_, txLen_, 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) < 0 ? 0 : 1;
+    if (sendto(fd_, tx_, len, 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) < 0) {
+        s_txFailCount.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    return 1;
 }
 
 void BufferedUDP::setNotify(TaskHandle_t task) {
-    s_notify = task;
+    s_notify.store(task, std::memory_order_release);
 }
 
 bool BufferedUDP::takeNotified() {
-    if (!s_notified) return false;
-    s_notified = false;
-    return true;
+    return s_notified.exchange(false, std::memory_order_acq_rel);
 }
 
 uint32_t BufferedUDP::queuedMax() {
-    return s_queuedMax;
+    return s_queuedMax.load(std::memory_order_relaxed);
 }
 
 uint32_t BufferedUDP::fullCount() {
-    return s_fullCount;
+    return s_fullCount.load(std::memory_order_relaxed);
+}
+
+uint32_t BufferedUDP::txFailCount() {
+    return s_txFailCount.load(std::memory_order_relaxed);
 }
 
 uint32_t BufferedUDP::slotsEach() {
-    return s_slotsEach;
+    return s_slotsEach.load(std::memory_order_relaxed);
 }
 
 bool BufferedUDP::inPsram() {
-    return s_inPsram;
+    return s_inPsram.load(std::memory_order_relaxed);
 }
 
 bool BufferedUDP::taskRunning() {
-    return s_rxTask != nullptr;
+    return s_rxTask.load(std::memory_order_acquire) != nullptr;
 }
 
 uint32_t BufferedUDP::taskStackFree() {
-    return s_rxTask ? uxTaskGetStackHighWaterMark(s_rxTask) : 0;
+    TaskHandle_t h = s_rxTask.load(std::memory_order_acquire);
+    return h ? uxTaskGetStackHighWaterMark(h) : 0;
 }

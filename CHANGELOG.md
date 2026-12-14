@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.11.2
+
+- Setup hotspot uses your TX power setting now, not full power
+- Malformed network MIDI packets get dropped instead of leaking stray bytes to the device
+- A peer turning down the invite is noticed right away instead of retried for 13 s
+- Re-invites the peer 2 s after a session drops, not up to 30 s later
+- Setup hotspot no longer gets knocked off its channel while WiFi keeps retrying
+- Fixed a crash when a USB device drops off while it's being set up
+- USB audio + MIDI devices keep their audio endpoints untouched
+- Firmware upload asks before flashing and cleans up properly when a flash fails
+- Settings export can't be triggered from another website
+- `/diag` shows failed UDP sends as `tx_fail=` on the `rtp_rx=` line
+- Lots of small fixes: network list when only hidden networks are found, "Scan anyway" sticking across reloads, USB log prints that could hold up MIDI, counter races in `/diag`, recorder download edge cases
+
 ## 1.11.1
 
 - Downloading the flight recorder no longer disturbs MIDI. While MIDI is

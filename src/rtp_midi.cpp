@@ -1,6 +1,8 @@
 ﻿#include "rtp_midi.h"
 
 #include <Arduino.h>
+#include <atomic>
+#include <esp_random.h>
 #include <AppleMIDI.h>
 #include <WiFi.h>
 
@@ -13,7 +15,7 @@
 // (a session the DAW opened never timing out, a lost OK locking a peer out,
 // journal and datagram parsing -- see the script). Never build against a copy
 // it has not patched, or has patched with an older set.
-#if !defined(ESP32_MIDI_WIFI_APPLEMIDI_PATCHSET) || ESP32_MIDI_WIFI_APPLEMIDI_PATCHSET != 2
+#if !defined(ESP32_MIDI_WIFI_APPLEMIDI_PATCHSET) || ESP32_MIDI_WIFI_APPLEMIDI_PATCHSET != 3
 #error "AppleMIDI is unpatched or stale: delete .pio/libdeps and rebuild (tools/patch_applemidi.py)"
 #endif
 
@@ -85,7 +87,9 @@ static_assert(RtpMidi::PEER_NAME_LEN == EspMidiSettings::MaxSessionNameLen,
 
 namespace {
 bool started = false;
+bool s_invitedOnce = false;
 uint32_t s_lastInviteMs = 0;
+uint32_t s_inviteDelayMs = 30000;
 bool s_backlog = false;  // the last drain stopped with input still waiting
 
 // The settings the session needs, copied once by configure() (see the header).
@@ -106,10 +110,11 @@ using RtpMidi::MAX_PEERS;
 using RtpMidi::PEER_NAME_LEN;
 APPLEMIDI_NAMESPACE::ssrc_t s_peerSsrc[MAX_PEERS];
 char s_peerName[MAX_PEERS][PEER_NAME_LEN + 1];
-int s_peerCount = 0;
+std::atomic<int> s_peerCount{0};
 
 int findPeer(APPLEMIDI_NAMESPACE::ssrc_t ssrc) {
-    for (int i = 0; i < s_peerCount; i++)
+    const int n = s_peerCount.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; i++)
         if (s_peerSsrc[i] == ssrc) return i;
     return -1;
 }
@@ -126,7 +131,7 @@ int s_evlogNext = 0;
 portMUX_TYPE s_evlogMux = portMUX_INITIALIZER_UNLOCKED;
 // Bumped on every new line and every exception (the per-kind totals under the
 // ring change even when the rate limit holds a line back). MIDI task only.
-volatile uint32_t s_evlogVersion = 0;
+std::atomic<uint32_t> s_evlogVersion{0};
 
 void evlog(const char* fmt, ...) {
     char line[EVLOG_LINE];
@@ -139,7 +144,7 @@ void evlog(const char* fmt, ...) {
     memcpy(s_evlog[s_evlogNext], line, sizeof(line));
     s_evlogNext = (s_evlogNext + 1) % EVLOG_SIZE;
     portEXIT_CRITICAL(&s_evlogMux);
-    s_evlogVersion++;
+    s_evlogVersion.fetch_add(1, std::memory_order_relaxed);
     LogQueue::printf("[rtp] %s", line);
 }
 
@@ -167,14 +172,14 @@ struct ExLog {
     bool seen;
     uint32_t lastMs;
     uint32_t heldBack;
-    uint32_t total;
+    std::atomic<uint32_t> total;
 };
 ExLog s_exLog[EX_KINDS + 1];  // + one slot for codes this build has no name for
 
 // A SESSION record for the flight recorder: peers after the event, then the
 // exception number and the SSRC or exception value.
 void recordSession(uint8_t what, uint8_t exception, uint32_t value) {
-    uint8_t d[6] = {(uint8_t)s_peerCount, exception};
+    uint8_t d[6] = {(uint8_t)s_peerCount.load(std::memory_order_relaxed), exception};
     memcpy(d + 2, &value, 4);
     Recorder::put(Recorder::SESSION, what, d, sizeof(d));
 }
@@ -186,8 +191,8 @@ void onException(const APPLEMIDI_NAMESPACE::ssrc_t&,
     // Every one, unlike the event ring's rate-limited lines.
     recordSession(Recorder::SESSION_EXCEPTION, (uint8_t)static_cast<int>(e), (uint32_t)value);
     ExLog& ex = s_exLog[kind];
-    ex.total++;
-    s_evlogVersion++;
+    ex.total.fetch_add(1, std::memory_order_relaxed);
+    s_evlogVersion.fetch_add(1, std::memory_order_relaxed);
     const uint32_t now = millis();
     if (ex.seen && now - ex.lastMs < EX_LOG_GAP_MS) {
         ex.heldBack++;
@@ -207,12 +212,15 @@ void onException(const APPLEMIDI_NAMESPACE::ssrc_t&,
 // attempts before cleaning up, so a fresh sendInvite every 30 s never
 // stacks pending participants.
 constexpr uint32_t INVITE_RETRY_MS = 30000;
+constexpr uint32_t INVITE_RECONNECT_MS = 2000;
 
 void inviteTick() {
-    if (!s_hasTarget || s_peerCount > 0) return;
-    uint32_t now = millis();
-    if (s_lastInviteMs != 0 && now - s_lastInviteMs < INVITE_RETRY_MS) return;
+    if (!s_hasTarget || s_peerCount.load(std::memory_order_relaxed) > 0) return;
+    const uint32_t now = millis();
+    if (s_invitedOnce && now - s_lastInviteMs < s_inviteDelayMs) return;
+    s_invitedOnce = true;
     s_lastInviteMs = now;
+    s_inviteDelayMs = INVITE_RETRY_MS;
     if (AppleMIDI.sendInvite(s_targetIp, s_targetPort)) {
         recordSession(Recorder::SESSION_INVITE, 0, (uint32_t)s_targetIp);
         LogQueue::printf("[rtp] inviting peer %u.%u.%u.%u:%u", s_targetIp[0], s_targetIp[1],
@@ -221,22 +229,24 @@ void inviteTick() {
 }
 
 void onPeerConnected(const APPLEMIDI_NAMESPACE::ssrc_t& ssrc, const char* name) {
+    int count = s_peerCount.load(std::memory_order_relaxed);
     int i = findPeer(ssrc);
     if (i >= 0) {
         // The peer re-sent its IN or OK: the session was already up.
         recordSession(Recorder::SESSION_RECONNECTED, 0, ssrc);
-        evlog("re-connected \"%s\" (peers %d)", s_peerName[i], s_peerCount);
+        evlog("re-connected \"%s\" (peers %d)", s_peerName[i], count);
         return;
     }
-    if (s_peerCount == MAX_PEERS) return;  // cannot happen: the library caps it
-    i = s_peerCount++;
+    if (count == MAX_PEERS) return;  // cannot happen: the library caps it
+    i = count++;
     s_peerSsrc[i] = ssrc;
     // The library's copy may lack its terminator (fixed by the name-nul
     // patch); never read past the field either way.
     snprintf(s_peerName[i], sizeof(s_peerName[i]), "%.*s", (int)PEER_NAME_LEN,
              (name && name[0]) ? name : "?");
+    s_peerCount.store(count, std::memory_order_relaxed);
     recordSession(Recorder::SESSION_CONNECTED, 0, ssrc);
-    evlog("connected \"%s\" (peers %d)", s_peerName[i], s_peerCount);
+    evlog("connected \"%s\" (peers %d)", s_peerName[i], count);
 }
 
 void onPeerDisconnected(const APPLEMIDI_NAMESPACE::ssrc_t& ssrc) {
@@ -246,15 +256,22 @@ void onPeerDisconnected(const APPLEMIDI_NAMESPACE::ssrc_t& ssrc) {
     // pointless USB messages (1.5.4).
     const int i = findPeer(ssrc);
     if (i < 0) return;
-    evlog("disconnected \"%s\" (peers %d)", s_peerName[i], s_peerCount - 1);
-    s_peerCount--;
-    if (i != s_peerCount) {  // move the last entry into the gap
-        s_peerSsrc[i] = s_peerSsrc[s_peerCount];
-        memcpy(s_peerName[i], s_peerName[s_peerCount], sizeof(s_peerName[i]));
+    int count = s_peerCount.load(std::memory_order_relaxed);
+    evlog("disconnected \"%s\" (peers %d)", s_peerName[i], count - 1);
+    count--;
+    if (i != count) {  // move the last entry into the gap
+        s_peerSsrc[i] = s_peerSsrc[count];
+        memcpy(s_peerName[i], s_peerName[count], sizeof(s_peerName[i]));
     }
+    s_peerCount.store(count, std::memory_order_relaxed);
     recordSession(Recorder::SESSION_DISCONNECTED, 0, ssrc);
     Recorder::trigger(Recorder::TRIG_SESSION);
-    if (s_peerCount == 0) {
+    if (count == 0) {
+        // Re-invite shortly after a session drop instead of waiting out whatever
+        // remains of an earlier 30 s window.
+        s_invitedOnce = true;
+        s_lastInviteMs = millis();
+        s_inviteDelayMs = INVITE_RECONNECT_MS;
         // An orphaned surface must not keep showing the dead session's last
         // frame as if it were live -- dark is honest (1.2.0).
         MidiBridge::blankSurface();
@@ -380,51 +397,51 @@ bool RtpMidi::backlogged() {
 }
 
 bool RtpMidi::hasPeer() {
-    return s_peerCount > 0;
+    return s_peerCount.load(std::memory_order_relaxed) > 0;
 }
 
 int RtpMidi::peerCount() {
-    return s_peerCount;
+    return s_peerCount.load(std::memory_order_relaxed);
 }
 
 const char* RtpMidi::peerName(int i) {
-    return i >= 0 && i < s_peerCount ? s_peerName[i] : "";
+    return i >= 0 && i < s_peerCount.load(std::memory_order_relaxed) ? s_peerName[i] : "";
 }
 
 void RtpMidi::sendNoteOn(uint8_t channel, uint8_t note, uint8_t velocity) {
-    if (started && s_peerCount > 0) MIDI.sendNoteOn(note, velocity, channel);
+    if (started && s_peerCount.load(std::memory_order_relaxed) > 0) MIDI.sendNoteOn(note, velocity, channel);
 }
 
 void RtpMidi::sendNoteOff(uint8_t channel, uint8_t note, uint8_t velocity) {
-    if (started && s_peerCount > 0) MIDI.sendNoteOff(note, velocity, channel);
+    if (started && s_peerCount.load(std::memory_order_relaxed) > 0) MIDI.sendNoteOff(note, velocity, channel);
 }
 
 void RtpMidi::sendControlChange(uint8_t channel, uint8_t controller, uint8_t value) {
-    if (started && s_peerCount > 0) MIDI.sendControlChange(controller, value, channel);
+    if (started && s_peerCount.load(std::memory_order_relaxed) > 0) MIDI.sendControlChange(controller, value, channel);
 }
 
 void RtpMidi::sendProgramChange(uint8_t channel, uint8_t program) {
-    if (started && s_peerCount > 0) MIDI.sendProgramChange(program, channel);
+    if (started && s_peerCount.load(std::memory_order_relaxed) > 0) MIDI.sendProgramChange(program, channel);
 }
 
 void RtpMidi::sendAfterTouch(uint8_t channel, uint8_t pressure) {
-    if (started && s_peerCount > 0) MIDI.sendAfterTouch(pressure, channel);
+    if (started && s_peerCount.load(std::memory_order_relaxed) > 0) MIDI.sendAfterTouch(pressure, channel);
 }
 
 void RtpMidi::sendAfterTouchPoly(uint8_t channel, uint8_t note, uint8_t pressure) {
-    if (started && s_peerCount > 0) MIDI.sendAfterTouch(note, pressure, channel);
+    if (started && s_peerCount.load(std::memory_order_relaxed) > 0) MIDI.sendAfterTouch(note, pressure, channel);
 }
 
 void RtpMidi::sendPitchBend(uint8_t channel, int value) {
-    if (started && s_peerCount > 0) MIDI.sendPitchBend(value, channel);
+    if (started && s_peerCount.load(std::memory_order_relaxed) > 0) MIDI.sendPitchBend(value, channel);
 }
 
 void RtpMidi::sendSysEx(const uint8_t* data, uint16_t length) {
-    if (started && s_peerCount > 0) MIDI.sendSysEx(length, data, true);
+    if (started && s_peerCount.load(std::memory_order_relaxed) > 0) MIDI.sendSysEx(length, data, true);
 }
 
 void RtpMidi::sendSystemCommon(uint8_t status, uint8_t d1, uint8_t d2) {
-    if (!started || s_peerCount == 0) return;
+    if (!started || s_peerCount.load(std::memory_order_relaxed) == 0) return;
     switch (status) {
         case 0xF1: MIDI.sendTimeCodeQuarterFrame(d1 & 0x7F); break;
         case 0xF2: MIDI.sendSongPosition((d1 & 0x7F) | ((d2 & 0x7F) << 7)); break;
@@ -436,13 +453,13 @@ void RtpMidi::sendSystemCommon(uint8_t status, uint8_t d1, uint8_t d2) {
 
 void RtpMidi::sendRealTime(uint8_t status) {
     // 0xFE toward the host is the bridge's own heartbeat only (see the header).
-    if (!started || s_peerCount == 0 || status == 0xFE) return;
+    if (!started || s_peerCount.load(std::memory_order_relaxed) == 0 || status == 0xFE) return;
     // The library sends F8, FA, FB, FC and FF and ignores anything else.
     MIDI.sendRealTime(static_cast<midi::MidiType>(status));
 }
 
 void RtpMidi::sendActiveSensing() {
-    if (started && s_peerCount > 0)
+    if (started && s_peerCount.load(std::memory_order_relaxed) > 0)
         MIDI.sendRealTime(midi::ActiveSensing);
 }
 
@@ -462,18 +479,19 @@ void RtpMidi::appendEventLog(String& out, const char* sep) {
     // Exact per-kind totals since boot, which the ring's rate limit hides.
     bool any = false;
     for (size_t k = 0; k <= EX_KINDS; k++) {
-        if (s_exLog[k].total == 0) continue;
+        const uint32_t total = s_exLog[k].total.load(std::memory_order_relaxed);
+        if (total == 0) continue;
         out += any ? ", " : "exceptions since boot: ";
         out += k < EX_KINDS ? EXCEPTION_NAMES[k] : "?";
         out += " x";
-        out += String((unsigned long)s_exLog[k].total);
+        out += String((unsigned long)total);
         any = true;
     }
     if (any) out += sep;
 }
 
 uint32_t RtpMidi::eventLogVersion() {
-    return s_evlogVersion;
+    return s_evlogVersion.load(std::memory_order_relaxed);
 }
 
 const char* RtpMidi::exceptionName(uint8_t code) {

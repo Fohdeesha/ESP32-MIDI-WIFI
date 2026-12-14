@@ -63,9 +63,26 @@ bool sameSettings(const Config::Values& a, const Config::Values& b) {
 }  // namespace
 
 void Config::load() {
-    prefs.begin("midicfg", false);  // read-write so first boot creates the namespace
-    readStored(values);
-    prefs.end();
+    if (prefs.begin("midicfg", false)) {  // read-write so first boot creates the namespace
+        readStored(values);
+        prefs.end();
+    } else {
+        Serial.println("[cfg] NVS open failed -- using defaults");
+        values = {};
+        values.sessionName = "ESP32-MIDI";
+        values.targetPort = 5004;
+        values.webPass = "midimidi";
+        values.staticMask = "255.255.255.0";
+        values.usbIface = IFACE_AUTO;
+        values.usbCable = 0;
+        values.usbCableOut = CABLE_SAME;
+        values.txPower = TX_POWER_DEFAULT;
+        values.recTriggers = REC_TRIGGERS_ALL;
+    }
+    if (values.sessionName.length() < 1 || values.sessionName.length() > 24) {
+        values.sessionName = "ESP32-MIDI";
+    }
+    if (values.targetPort == 0) values.targetPort = 5004;
     if (values.usbCable > 15 && values.usbCable != CABLE_ALL) values.usbCable = 0;
     if (values.usbCableOut > 15 && values.usbCableOut != CABLE_SAME) {
         values.usbCableOut = CABLE_SAME;

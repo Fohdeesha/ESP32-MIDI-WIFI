@@ -1,6 +1,7 @@
 #include "usb_midi_host.h"
 
 #include <Arduino.h>
+#include <atomic>
 #include <cstdarg>
 #include <cstring>
 
@@ -9,6 +10,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "hal/usb_dwc_ll.h"
+#include "log_queue.h"
 #include "recorder.h"
 #include "soc/usb_dwc_struct.h"
 #include "usb/usb_host.h"
@@ -71,12 +73,13 @@ usb_transfer_t* s_xfers[NUM_RX_TRANSFERS] = {};
 usb_transfer_t* s_txXfer = nullptr;
 QueueHandle_t s_txQueue = nullptr;
 bool s_txInFlight = false;  // touched only from the client task
-uint32_t s_txDone = 0;
-uint32_t s_txDropped = 0;  // MIDI task: packets lost to a full TX queue (post-backpressure)
+uint32_t s_attachGen = 0;   // bumped per attach/detach so leaked transfers are ignored
+std::atomic<uint32_t> s_txDone{0};
+std::atomic<uint32_t> s_txDropped{0};  // MIDI task: packets lost to a full TX queue (post-backpressure)
 // Client task: packets in transfers that failed, or stranded in the queue by a
 // detach. Separate from s_txDropped because each counter has ONE writer task --
 // two tasks read-modify-writing one counter lose increments.
-volatile uint32_t s_txLost = 0;
+std::atomic<uint32_t> s_txLost{0};
 volatile int s_inFlight = 0;
 // Health bookkeeping (read from other tasks by healthy()):
 // s_rxActive counts IN transfers currently submitted. A transfer that errors
@@ -113,7 +116,12 @@ volatile uint32_t s_rxRetired = 0;      // taken out of the active set (depth--)
                                         // for recovery, or the device went away
 volatile uint32_t s_rxQueueDrops = 0;   // packets lost to a full RX queue (MIDI task behind)
 // Task woken whenever IN packets are queued (the MIDI task), or null.
-TaskHandle_t volatile s_rxNotify = nullptr;
+std::atomic<TaskHandle_t> s_rxNotify{nullptr};
+// Set by resetDiag() in loop(); applied by usbh_client on its next pass so
+// loop() never races RMW increments on client-owned counters.
+std::atomic<bool> s_diagResetClient{false};
+// Guards the 64-bit TX latency sum + count pair for tear-free mean reads.
+portMUX_TYPE s_diagMux = portMUX_INITIALIZER_UNLOCKED;
 
 // --- OUT-pipeline instrumentation ------------------------------------------
 // healthy() has always been able to say "an OUT transfer has sat unACKed for
@@ -134,11 +142,11 @@ TaskHandle_t volatile s_rxNotify = nullptr;
 // status page shows (s_txDone / s_txDropped, and the event counts) are
 // deliberately NOT part of that -- see resetDiag().
 volatile uint32_t s_txSubmitUs = 0;
-volatile uint32_t s_txXferCount = 0;    // completed OUT transfers
+uint32_t s_txXferCount = 0;             // completed OUT transfers (under s_diagMux with sum)
 volatile uint32_t s_txLatMaxUs = 0;     // worst submit->complete
-volatile uint32_t s_txLatSumUs = 0;     // /count = mean (wraps ~71 min of latency)
+uint64_t s_txLatSumUs = 0;              // /count = mean (64-bit: never wraps)
 volatile uint32_t s_txLatHist[6] = {};  // <1, <2, <5, <20, <100, >=100 ms
-volatile uint32_t s_txQueueMax = 0;     // high-water TX queue depth (cap 1024)
+std::atomic<uint32_t> s_txQueueMax{0};  // high-water TX queue depth (cap 1024)
 volatile uint32_t s_txMaxPkts = 0;      // most packets packed into one transfer
 volatile uint32_t s_txErrors = 0;       // OUT transfers that did not COMPLETE
 volatile uint32_t s_txStalls = 0;       // transfers slower than 100 ms
@@ -149,7 +157,7 @@ volatile uint32_t s_txWedges = 0;       // ...of those, slower than the 2 s heal
 // event count that is not reset, and rewinding one of a pair makes the row
 // read as a contradiction.
 volatile uint32_t s_txPktsWindow = 0;
-volatile uint32_t s_txDropWindow = 0;
+std::atomic<uint32_t> s_txDropWindow{0};
 volatile uint32_t s_txLostWindow = 0;
 
 // Flags set in the client event callback, acted on in the client task loop
@@ -183,7 +191,7 @@ void setStatus(const char* fmt, ...) {
 // too much to copy under a spinlock, so readers check a generation count
 // instead: odd while the client task is writing, bumped again when done.
 char s_descDump[4096] = "";
-volatile uint32_t s_descGen = 0;
+std::atomic<uint32_t> s_descGen{0};
 
 // --- Enumeration recovery (1.7.1) ------------------------------------------
 // ESP-IDF 4.4's hub driver makes exactly ONE enumeration attempt per
@@ -320,13 +328,21 @@ __attribute__((noinline)) void keepStackLine(const char* fmt, va_list args) {
 }
 
 int logHook(const char* fmt, va_list args) {
-    // ESP_LOGx formats begin "<L> (%u) %s: " -- timestamp, then tag -- so when
-    // the format says exactly that, the second argument IS the tag and is safe
-    // to peek at without formatting anything.
-    if (fmt && fmt[0] && strncmp(fmt + 1, " (%u) %s: ", 10) == 0) {
+    // ESP_LOGx formats begin "[optional ANSI color]<L> (%u|%lu) %s: " --
+    // timestamp, then tag -- so when the format matches, the second argument
+    // IS the tag and is safe to peek at without formatting anything.
+    const char* p = fmt;
+    if (p && p[0] == '\x1b' && p[1] == '[') {
+        const char* m = strchr(p + 2, 'm');
+        if (m) p = m + 1;
+    }
+    const bool isU = p && p[0] && strncmp(p + 1, " (%u) %s: ", 10) == 0;
+    const bool isLu = !isU && p && p[0] && strncmp(p + 1, " (%lu) %s: ", 11) == 0;
+    if (isU || isLu) {
         va_list peek;
         va_copy(peek, args);
-        (void)va_arg(peek, unsigned);
+        if (isU) (void)va_arg(peek, unsigned);
+        else (void)va_arg(peek, unsigned long);
         const char* tag = va_arg(peek, const char*);
         va_end(peek);
         if (tag && isUsbTag(tag)) {
@@ -387,9 +403,11 @@ void formatDescriptors(const usb_config_desc_t* cfg) {
 }
 
 void dumpDescriptors(const usb_config_desc_t* cfg) {
-    s_descGen++;  // odd: being written (see s_descGen)
+    const uint32_t g = s_descGen.load(std::memory_order_relaxed);
+    s_descGen.store(g + 1, std::memory_order_release);  // odd: being written
+    std::atomic_thread_fence(std::memory_order_acq_rel);
     formatDescriptors(cfg);
-    s_descGen++;
+    s_descGen.store(g + 2, std::memory_order_release);
 }
 
 void utf16ToAscii(const usb_str_desc_t* sd, char* out, size_t outLen) {
@@ -433,6 +451,12 @@ bool isEpError(usb_transfer_status_t st) {
 }
 
 void onTransferDone(usb_transfer_t* xfer) {
+    if ((uintptr_t)xfer->context != s_attachGen) {
+        // Stale transfer leaked by a previous detach that timed out: free it
+        // now without touching the current attachment's state.
+        usb_host_transfer_free(xfer);
+        return;
+    }
     s_inFlight--;
     const uint32_t now_us = micros();
     const int slot = rxSlot(xfer);
@@ -450,7 +474,7 @@ void onTransferDone(usb_transfer_t* xfer) {
             s_rxGapHist[ms < 1 ? 0 : ms < 2 ? 1 : ms < 5 ? 2
                                  : ms < 10 ? 3 : ms < 50 ? 4 : 5]++;
         }
-        s_rxLastDoneUs = now_us;
+        s_rxLastDoneUs = now_us ? now_us : 1;
         s_rxXferCount++;
         const uint32_t pkts = (uint32_t)xfer->actual_num_bytes / 4;
         if (pkts > s_rxMaxPkts) s_rxMaxPkts = pkts;
@@ -472,14 +496,14 @@ void onTransferDone(usb_transfer_t* xfer) {
             }
         }
         // Wake the MIDI task now rather than at its next 1 ms poll (1.8.0).
-        TaskHandle_t notify = s_rxNotify;
+        TaskHandle_t notify = s_rxNotify.load(std::memory_order_acquire);
         if (queued && notify) xTaskNotifyGive(notify);
         if (usb_host_transfer_submit(xfer) == ESP_OK) {
             const uint32_t sub_us = micros();
             // resub: how long the endpoint went unpolled by THIS slot
             const uint32_t resub = sub_us - now_us;
             if (resub > s_rxResubMaxUs) s_rxResubMaxUs = resub;
-            if (slot >= 0) s_rxSubmitUs[slot] = sub_us;
+            if (slot >= 0) s_rxSubmitUs[slot] = sub_us ? sub_us : 1;
             s_inFlight++;
             return;
         }
@@ -522,7 +546,8 @@ void recoverRx(uint32_t now) {
         if (!s_rxParked[i] || !s_xfers[i]) continue;
         if (usb_host_transfer_submit(s_xfers[i]) != ESP_OK) break;  // still refused
         s_rxParked[i] = false;
-        s_rxSubmitUs[i] = micros();
+        const uint32_t sub_us = micros();
+        s_rxSubmitUs[i] = sub_us ? sub_us : 1;
         s_inFlight++;
         s_rxActive++;
         s_rxRecovered++;
@@ -559,7 +584,8 @@ void serviceTx() {
     if (usb_host_transfer_submit(s_txXfer) == ESP_OK) {
         s_txHeld = 0;
         s_txInFlight = true;
-        s_txSubmitMs = millis();
+        const uint32_t nowMs = millis();
+        s_txSubmitMs = nowMs ? nowMs : 1;
         s_txSubmitUs = micros();
         if ((uint32_t)(n / 4) > s_txMaxPkts) s_txMaxPkts = n / 4;
         s_inFlight++;
@@ -570,12 +596,20 @@ void serviceTx() {
 }
 
 void onTxDone(usb_transfer_t* xfer) {
+    if ((uintptr_t)xfer->context != s_attachGen) {
+        usb_host_transfer_free(xfer);
+        return;
+    }
     s_inFlight--;
     s_txInFlight = false;
     s_txSubmitMs = 0;
+    // Every transfer counts, failed ones too: a wedge ends when the port reset
+    // fails it, and it is the one these figures exist to show.
     const uint32_t lat = micros() - s_txSubmitUs;
+    portENTER_CRITICAL(&s_diagMux);
     s_txXferCount++;
     s_txLatSumUs += lat;
+    portEXIT_CRITICAL(&s_diagMux);
     if (lat > s_txLatMaxUs) s_txLatMaxUs = lat;
     s_txLatHist[lat < 1000 ? 0 : lat < 2000 ? 1 : lat < 5000 ? 2
                 : lat < 20000              ? 3
@@ -585,7 +619,7 @@ void onTxDone(usb_transfer_t* xfer) {
     if (lat >= 2000000) s_txWedges++;
     if (xfer->status == USB_TRANSFER_STATUS_COMPLETED) {
         const uint32_t n = xfer->actual_num_bytes / 4;
-        s_txDone += n;
+        s_txDone.fetch_add(n, std::memory_order_relaxed);
         s_txPktsWindow += n;
         serviceTx();  // keep draining if more queued up meanwhile
         return;
@@ -593,7 +627,7 @@ void onTxDone(usb_transfer_t* xfer) {
     // The packets of an unsuccessful transfer are gone. Count them, so that
     // "delivered + dropped" still accounts for everything that was written.
     const uint32_t lost = (uint32_t)xfer->num_bytes / 4;
-    s_txLost += lost;
+    s_txLost.fetch_add(lost, std::memory_order_relaxed);
     s_txLostWindow += lost;
     s_txErrors++;
     {
@@ -695,8 +729,8 @@ int chooseIface() {
         pick = firstUsableIface(-1);
         s_ifaceFallback = pick >= 0;
         if (s_ifaceFallback) {
-            Serial.printf("[usb] configured interface %u absent -- using %u instead\n",
-                          s_prefIface, s_ifaceList[pick].num);
+            LogQueue::printf("[usb] configured interface %u absent -- using %u instead",
+                             s_prefIface, s_ifaceList[pick].num);
         }
     }
     return pick;
@@ -722,7 +756,7 @@ bool prepareIface(int idx) {
             s_xfers[i]->bEndpointAddress = s_epIn;
             s_xfers[i]->num_bytes = mps;
             s_xfers[i]->callback = onTransferDone;
-            s_xfers[i]->context = nullptr;
+            s_xfers[i]->context = (void*)(uintptr_t)s_attachGen;
         }
         if (!s_xfers[0]) s_epIn = 0;  // out of memory: treat as send-only
     }
@@ -734,7 +768,7 @@ bool prepareIface(int idx) {
             s_txXfer->device_handle = s_device;
             s_txXfer->bEndpointAddress = s_epOut;
             s_txXfer->callback = onTxDone;
-            s_txXfer->context = nullptr;
+            s_txXfer->context = (void*)(uintptr_t)s_attachGen;
         }
     }
     return s_epIn != 0 || s_epOut != 0;
@@ -750,7 +784,7 @@ void discardTxQueue() {
         xQueueReset(s_txQueue);
     }
     s_txHeld = 0;
-    s_txLost += n;
+    s_txLost.fetch_add(n, std::memory_order_relaxed);
     s_txLostWindow += n;
 }
 
@@ -779,18 +813,31 @@ void freeTransfers() {
 // The P1-M reports its high-speed bulk MPS (512) even when enumerated at
 // full speed (non-compliant; a FS device must report <= 64). The S3 host is
 // FS-only, so pipe allocation rejects the claim with ESP_ERR_NOT_SUPPORTED.
-// Clamp the stack's cached descriptor to the FS maximum -- at FS the device
-// can't put more than 64 bytes in a packet regardless of what it declares.
+// Clamp only Bulk/Interrupt endpoints inside Audio/MIDIStreaming interfaces
+// (sparing isochronous audio endpoints on composite interfaces, whose FS MPS
+// can legally reach 1023, and preserving zero base MPS so enumerateMidiIfaces
+// still rejects broken descriptors).
 void clampFullSpeedMps(const usb_config_desc_t* cfg) {
     if (!cfg) return;
     const uint8_t* p = (const uint8_t*)cfg;
     const uint8_t* end = p + cfg->wTotalLength;
+    bool inMidi = false;
     while (p + 2 <= end && p[0] >= 2 && p + p[0] <= end) {
-        if (isEpDesc(p)) {  // never write past a short descriptor
+        if (p[1] == USB_B_DESCRIPTOR_TYPE_INTERFACE) {
+            inMidi = false;
+            if (isIfaceDesc(p)) {
+                const usb_intf_desc_t* id = (const usb_intf_desc_t*)p;
+                inMidi = id->bInterfaceClass == USB_CLASS_AUDIO_ &&
+                         id->bInterfaceSubClass == USB_SUBCLASS_MIDI_STREAMING;
+            }
+        } else if (inMidi && isEpDesc(p)) {  // never write past a short descriptor
             usb_ep_desc_t* ed = (usb_ep_desc_t*)const_cast<uint8_t*>(p);
-            if (ed->wMaxPacketSize > 64) {
-                Serial.printf("[usb] ep %02x: clamping bogus MPS %u -> 64\n",
-                              ed->bEndpointAddress, ed->wMaxPacketSize);
+            const uint8_t xt = ed->bmAttributes & USB_BM_ATTRIBUTES_XFERTYPE_MASK;
+            const uint16_t mps = ed->wMaxPacketSize & 0x7FF;
+            if ((xt == USB_BM_ATTRIBUTES_XFER_BULK || xt == USB_BM_ATTRIBUTES_XFER_INT) &&
+                mps > 64) {
+                LogQueue::printf("[usb] ep %02x: clamping bogus MPS %u -> 64",
+                                 ed->bEndpointAddress, ed->wMaxPacketSize);
                 ed->wMaxPacketSize = 64;
             }
         }
@@ -801,18 +848,22 @@ void clampFullSpeedMps(const usb_config_desc_t* cfg) {
 void attachDevice(uint8_t addr) {
     if (s_device) return;  // single-device bridge; ignore extra plugs
     if (usb_host_device_open(s_client, addr, &s_device) != ESP_OK) {
-        Serial.println("[usb] device_open failed");
+        LogQueue::printf("[usb] device_open failed");
         setStatus("device seen but open failed");
         s_device = nullptr;
         return;
     }
-    usb_device_info_t info;
+    s_attachGen++;
+    usb_device_info_t info = {};
     const usb_device_desc_t* dd = nullptr;
-    usb_host_device_info(s_device, &info);
+    if (usb_host_device_info(s_device, &info) == ESP_OK) {
+        utf16ToAscii(info.str_desc_product, s_productName, sizeof(s_productName));
+    } else {
+        s_productName[0] = '\0';
+    }
     usb_host_get_device_descriptor(s_device, &dd);
-    utf16ToAscii(info.str_desc_product, s_productName, sizeof(s_productName));
-    Serial.printf("[usb] device at addr %u: VID %04x PID %04x \"%s\"\n", addr,
-                  dd ? dd->idVendor : 0, dd ? dd->idProduct : 0, s_productName);
+    LogQueue::printf("[usb] device at addr %u: VID %04x PID %04x \"%s\"", addr,
+                     dd ? dd->idVendor : 0, dd ? dd->idProduct : 0, s_productName);
     const usb_config_desc_t* cfg = nullptr;
     usb_host_get_active_config_descriptor(s_device, &cfg);
     dumpDescriptors(cfg);       // dump shows the device's original values
@@ -822,7 +873,7 @@ void attachDevice(uint8_t addr) {
 
     int pick = chooseIface();
     if (pick < 0 || !prepareIface(pick)) {
-        Serial.println("[usb] no usable MIDIStreaming interface -- not a USB MIDI device?");
+        LogQueue::printf("[usb] no usable MIDIStreaming interface -- not a USB MIDI device?");
         setStatus("\"%s\" (%04x:%04x): no MIDI interface", s_productName,
                   dd ? dd->idVendor : 0, dd ? dd->idProduct : 0);
         usb_host_device_close(s_client, s_device);
@@ -847,7 +898,7 @@ void attachDevice(uint8_t addr) {
         }
     }
     if (cerr != ESP_OK) {
-        Serial.printf("[usb] interface_claim failed: %s\n", esp_err_to_name(cerr));
+        LogQueue::printf("[usb] interface_claim failed: %s", esp_err_to_name(cerr));
         setStatus("\"%s\": claim if %u alt %u failed: %s", s_productName, s_ifaceNum,
                   s_ifaceAlt, esp_err_to_name(cerr));
         usb_host_device_close(s_client, s_device);
@@ -860,14 +911,6 @@ void attachDevice(uint8_t addr) {
     // can slip one packet in after detach emptied it -- meant for that
     // device, not this one.
     discardTxQueue();
-    s_connected = true;
-    portENTER_CRITICAL(&s_textMux);
-    s_claimedIface = s_ifaceNum;
-    s_claimedAlt = s_ifaceAlt;
-    portEXIT_CRITICAL(&s_textMux);
-    setStatus("connected: \"%s\" on interface %u%s%s", s_productName, s_ifaceNum,
-              s_epIn ? "" : " (device-bound only)",
-              s_ifaceFallback ? " -- configured interface absent" : "");
     s_rxActive = 0;
     // Instrumentation is per-attach, like s_cableRx.
     s_rxLastDoneUs = 0; s_rxDwellMaxUs = 0; s_rxResubMaxUs = 0; s_rxGapMaxUs = 0;
@@ -876,15 +919,25 @@ void attachDevice(uint8_t addr) {
     for (auto& h : s_rxGapHist) h = 0;
     for (int i = 0; i < NUM_RX_TRANSFERS; i++) {
         if (s_xfers[i] && usb_host_transfer_submit(s_xfers[i]) == ESP_OK) {
-            s_rxSubmitUs[i] = micros();
+            const uint32_t sub_us = micros();
+            s_rxSubmitUs[i] = sub_us ? sub_us : 1;
             s_inFlight++;
             s_rxActive++;
         }
     }
-    Serial.printf("[usb] MIDI interface %u alt %u claimed, IN ep 0x%02x OUT ep 0x%02x "
-                  "(%u/%u cables declared) -- listening\n",
-                  s_ifaceNum, s_ifaceAlt, s_epIn, s_epOut, s_ifaceList[pick].inCables,
-                  s_ifaceList[pick].outCables);
+    // Publish connected only once IN transfers are live so healthReason() never
+    // observes s_connected == true with s_rxActive == 0.
+    s_connected = true;
+    portENTER_CRITICAL(&s_textMux);
+    s_claimedIface = s_ifaceNum;
+    s_claimedAlt = s_ifaceAlt;
+    portEXIT_CRITICAL(&s_textMux);
+    setStatus("connected: \"%s\" on interface %u%s%s", s_productName, s_ifaceNum,
+              s_epIn ? "" : " (device-bound only)",
+              s_ifaceFallback ? " -- configured interface absent" : "");
+    LogQueue::printf("[usb] MIDI if %u alt %u claimed, IN %02x OUT %02x (%u/%u cables)",
+                     s_ifaceNum, s_ifaceAlt, s_epIn, s_epOut, s_ifaceList[pick].inCables,
+                     s_ifaceList[pick].outCables);
     {
         const uint16_t vid = dd ? dd->idVendor : 0, pid = dd ? dd->idProduct : 0;
         const uint8_t d[5] = {(uint8_t)vid, (uint8_t)(vid >> 8), (uint8_t)pid,
@@ -908,10 +961,11 @@ void detachDevice() {
     }
     if (s_inFlight > 0) {
         // Never seen: a gone device's transfers all come back NO_DEVICE within
-        // the drain. Should the stack still hold one, freeing it would be a
-        // use-after-free when it completes -- leak the lot instead.
-        Serial.printf("[usb] %d transfer(s) still in flight at detach -- not freed\n",
-                      (int)s_inFlight);
+        // the drain. Bump s_attachGen so any late completion frees itself
+        // without touching the next attachment's counters.
+        LogQueue::printf("[usb] %d transfer(s) still in flight at detach -- deferred free",
+                         (int)s_inFlight);
+        s_attachGen++;
         for (auto& x : s_xfers) x = nullptr;
         s_txXfer = nullptr;
     }
@@ -932,7 +986,7 @@ void detachDevice() {
     s_ifaceFallback = false;
     s_productName[0] = '\0';
     setStatus("host active, no device");
-    Serial.println("[usb] device disconnected");
+    LogQueue::printf("[usb] device disconnected");
 }
 
 void onClientEvent(const usb_host_client_event_msg_t* msg, void* /*arg*/) {
@@ -1010,8 +1064,8 @@ void enumWatchdog() {
     Recorder::put(Recorder::USB_STATE, Recorder::USB_ENUM_RETRY);
     s_lastRetryMs = now;
     if (s_retryStreak < 255) s_retryStreak++;
-    Serial.printf("[usb] device on the port but not enumerated for %lu ms -- retrying (#%lu)\n",
-                  (unsigned long)(now - s_unenumSinceMs), (unsigned long)s_enumRetries);
+    LogQueue::printf("[usb] device not enumerated for %lu ms -- retrying (#%lu)",
+                     (unsigned long)(now - s_unenumSinceMs), (unsigned long)s_enumRetries);
     s_unenumSinceMs = 0;
     setStatus("device on the port did not enumerate -- retrying (retry %lu)",
               (unsigned long)s_enumRetries);
@@ -1065,14 +1119,33 @@ void escalate(uint32_t now) {
     Recorder::put(Recorder::USB_STATE, Recorder::USB_PORT_RESET, &cause, 1);
     Recorder::trigger(Recorder::TRIG_USB_RESET);
     injectPortError();
-    Serial.printf("[usb] %s -- resetting the device's port (#%lu)\n", why,
-                  (unsigned long)s_portResets);
+    LogQueue::printf("[usb] %s -- resetting port (#%lu)", why,
+                     (unsigned long)s_portResets);
     setStatus("%s -- USB port reset (#%lu)", why, (unsigned long)s_portResets);
+}
+
+void applyDiagResetClient() {
+    if (!s_diagResetClient.exchange(false, std::memory_order_acq_rel)) return;
+    s_rxDwellMaxUs = s_rxResubMaxUs = s_rxGapMaxUs = 0;
+    s_rxXferCount = s_rxFullXfers = s_rxMaxPkts = 0;
+    s_rxErrors = s_rxRecovered = s_rxRetired = 0;
+    s_rxQueueDrops = 0;
+    for (auto& h : s_rxGapHist) h = 0;
+    portENTER_CRITICAL(&s_diagMux);
+    s_txXferCount = 0;
+    s_txLatSumUs = 0;
+    portEXIT_CRITICAL(&s_diagMux);
+    s_txLatMaxUs = 0;
+    s_txMaxPkts = 0;
+    s_txErrors = s_txStalls = s_txWedges = 0;
+    for (auto& h : s_txLatHist) h = 0;
+    s_txPktsWindow = s_txLostWindow = 0;
 }
 
 // One pass of the client task, separate from the loop so a host-side test can
 // step it deterministically.
 void clientPass() {
+    applyDiagResetClient();
     // Finite timeout as a TX-service backstop; writePacket() also calls
     // usb_host_client_unblock() so queued TX goes out immediately.
     usb_host_client_handle_events(s_client, pdMS_TO_TICKS(50));
@@ -1273,7 +1346,7 @@ bool UsbMidi::readPacket(uint8_t out[4]) {
 }
 
 void UsbMidi::setRxNotify(TaskHandle_t task) {
-    s_rxNotify = task;
+    s_rxNotify.store(task, std::memory_order_release);
 }
 
 bool UsbMidi::writePacket(const uint8_t pkt[4]) {
@@ -1294,8 +1367,8 @@ bool UsbMidi::writePacket(const uint8_t pkt[4]) {
     const uint32_t sub = s_txSubmitMs;
     const bool stuck = s_txHalted || s_resetPending || (sub && millis() - sub > TX_STUCK_MS);
     if (xQueueSend(s_txQueue, pkt, stuck ? 0 : pdMS_TO_TICKS(20)) != pdTRUE) {
-        s_txDropped++;
-        s_txDropWindow++;
+        s_txDropped.fetch_add(1, std::memory_order_relaxed);
+        s_txDropWindow.fetch_add(1, std::memory_order_relaxed);
         Recorder::putPacket(Recorder::USB_OUT, 0, pkt);
         return false;
     }
@@ -1308,7 +1381,10 @@ bool UsbMidi::writePacket(const uint8_t pkt[4]) {
     // long before the 20 ms backpressure wait starts costing drops.
     {
         const uint32_t depth = uxQueueMessagesWaiting(s_txQueue);
-        if (depth > s_txQueueMax) s_txQueueMax = depth;
+        uint32_t prev = s_txQueueMax.load(std::memory_order_relaxed);
+        while (depth > prev &&
+               !s_txQueueMax.compare_exchange_weak(prev, depth, std::memory_order_relaxed)) {
+        }
     }
     MidiPacket rec;
     memcpy(rec.b, pkt, 4);
@@ -1318,11 +1394,11 @@ bool UsbMidi::writePacket(const uint8_t pkt[4]) {
 }
 
 uint32_t UsbMidi::txDropCount() {
-    return s_txDropped + s_txLost;
+    return s_txDropped.load(std::memory_order_relaxed) + s_txLost.load(std::memory_order_relaxed);
 }
 
 uint32_t UsbMidi::txPacketCount() {
-    return s_txDone;
+    return s_txDone.load(std::memory_order_relaxed);
 }
 
 bool UsbMidi::deviceConnected() {
@@ -1415,13 +1491,14 @@ String UsbMidi::descriptorDump() {
     // Seqlock read (see s_descGen). The writer runs at a higher priority on
     // this same core, so a copy it interrupts is simply taken again.
     for (int tries = 0; tries < 4; tries++) {
-        const uint32_t gen = s_descGen;
+        const uint32_t gen = s_descGen.load(std::memory_order_acquire);
         if (gen & 1) {
             vTaskDelay(1);
             continue;
         }
         String copy(s_descDump);
-        if (s_descGen == gen) return copy;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (s_descGen.load(std::memory_order_acquire) == gen) return copy;
     }
     return String();
 }
@@ -1430,7 +1507,8 @@ uint32_t UsbMidi::descriptorVersion() {
     // The generation alone: odd mid-write, so the page sees a change and
     // fetches again once the writer is done. A torn read of the first byte
     // only decides whether the log shows for one poll.
-    return s_descDump[0] ? s_descGen : 0;
+    const uint32_t gen = s_descGen.load(std::memory_order_acquire);
+    return s_descDump[0] ? gen : 0;
 }
 
 void UsbMidi::appendRxDiag(String& out) {
@@ -1463,34 +1541,35 @@ void UsbMidi::appendRxDiag(String& out) {
 
 void UsbMidi::appendTxDiag(String& out) {
     char buf[448];  // as appendRxDiag
+    portENTER_CRITICAL(&s_diagMux);
     const uint32_t n = s_txXferCount;
+    const uint64_t latSum = s_txLatSumUs;
+    portEXIT_CRITICAL(&s_diagMux);
     snprintf(buf, sizeof(buf),
              "transfers=%lu pkts=%lu drops=%lu maxpkts=%lu | lat_mean=%lu us "
              "lat_max=%lu ms | lat <1ms:%lu <2:%lu <5:%lu <20:%lu <100:%lu "
              ">=100:%lu | qmax=%lu/1024 stalls=%lu wedges=%lu err=%lu",
              (unsigned long)n, (unsigned long)s_txPktsWindow,
-             (unsigned long)(s_txDropWindow + s_txLostWindow), (unsigned long)s_txMaxPkts,
-             (unsigned long)(n ? s_txLatSumUs / n : 0),
+             (unsigned long)(s_txDropWindow.load(std::memory_order_relaxed) + s_txLostWindow),
+             (unsigned long)s_txMaxPkts,
+             (unsigned long)(n ? latSum / n : 0),
              (unsigned long)(s_txLatMaxUs / 1000), (unsigned long)s_txLatHist[0],
              (unsigned long)s_txLatHist[1], (unsigned long)s_txLatHist[2],
              (unsigned long)s_txLatHist[3], (unsigned long)s_txLatHist[4],
-             (unsigned long)s_txLatHist[5], (unsigned long)s_txQueueMax,
+             (unsigned long)s_txLatHist[5],
+             (unsigned long)s_txQueueMax.load(std::memory_order_relaxed),
              (unsigned long)s_txStalls, (unsigned long)s_txWedges,
              (unsigned long)s_txErrors);
     out += buf;
 }
 
 void UsbMidi::resetDiag() {
-    s_rxDwellMaxUs = s_rxResubMaxUs = s_rxGapMaxUs = 0;
-    s_rxXferCount = s_rxFullXfers = s_rxMaxPkts = 0;
-    s_rxErrors = s_rxRecovered = s_rxRetired = 0;
-    s_rxQueueDrops = 0;
-    for (auto& h : s_rxGapHist) h = 0;
-    s_txXferCount = s_txLatMaxUs = s_txLatSumUs = 0;
-    s_txQueueMax = s_txMaxPkts = 0;
-    s_txErrors = s_txStalls = s_txWedges = 0;
-    for (auto& h : s_txLatHist) h = 0;
-    s_txPktsWindow = s_txDropWindow = s_txLostWindow = 0;
+    // Client-owned counters are zeroed by usbh_client on its next pass
+    // (applyDiagResetClient) so loop() never races RMW increments.
+    s_diagResetClient.store(true, std::memory_order_release);
+    s_txDropWindow.store(0, std::memory_order_relaxed);
+    s_txQueueMax.store(0, std::memory_order_relaxed);
+    if (s_client) usb_host_client_unblock(s_client);
     // NOT reset, deliberately: s_txDone / s_txDropped and the event counts are
     // the running totals the status page presents. Zeroing them here (as this
     // did until 1.6.2) silently rewound "packets delivered" and "dropped" while

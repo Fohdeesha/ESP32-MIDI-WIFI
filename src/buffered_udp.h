@@ -70,6 +70,7 @@ public:
     // For /diag, since boot.
     static uint32_t queuedMax();   // most datagrams ever waiting in one queue
     static uint32_t fullCount();   // times a full queue left datagrams in lwIP
+    static uint32_t txFailCount(); // times sendto() failed (lwIP/WiFi TX pressure)
     static uint32_t slotsEach();   // queue depth per socket (0 = none open yet)
     static bool inPsram();         // where the queues live
     static bool taskRunning();     // false = the MIDI task polls instead

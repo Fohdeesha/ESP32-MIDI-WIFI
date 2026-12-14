@@ -65,7 +65,7 @@ a{color:#8cf}
 <div id='nets'></div>
 <p id='n-none' hidden><small>No networks found yet -- reload to rescan.</small></p>
 <p id='n-busy' hidden><small>Scanning for networks...</small></p>
-<p id='n-paused' hidden><small>Network scanning is paused while a MIDI session is active -- a scan takes the radio off-channel for seconds and would interrupt the stream. <a href='/?scan=1'>Scan anyway</a> (expect a brief dropout), or just type the SSID above.</small></p>
+<p id='n-paused' hidden><small>Network scanning is paused while a MIDI session is active -- a scan takes the radio off-channel for seconds and would interrupt the stream. <a href='/?scan=1' id='n-force'>Scan anyway</a> (expect a brief dropout), or just type the SSID above.</small></p>
 <label>WiFi password <small>(leave blank to keep current)</small></label><input type='password' name='pass' value=''>
 <label>RTP-MIDI session name</label><input type='text' name='name' maxlength='24' value=''>
 <label>Connect to peer (IP, blank = accept incoming only)</label><input type='text' name='tip' value=''>
@@ -93,7 +93,7 @@ which is invalid. -->
 <form id='rebootform' method='POST' action='/reboot' onsubmit="return confirm('Reboot the device now?')"></form>
 <p><small>Reboot restarts the firmware without touching any settings; the MIDI session drops and re-establishes.</small></p>
 <h2>Firmware update</h2>
-<form method='POST' action='/update' enctype='multipart/form-data'><input type='file' name='fw' accept='.bin'><button type='submit'>Upload &amp; flash</button></form>
+<form id='updateform' method='POST' action='/update' enctype='multipart/form-data'><input type='file' name='fw' accept='.bin' required><button type='submit'>Upload &amp; flash</button></form>
 <h2>Config import &amp; export</h2>
 <form id='importform' method='POST' action='/config/import' enctype='multipart/form-data'><input type='file' name='cfg' accept='.json,application/json' required><button type='submit'>Import &amp; reboot</button></form>
 <form method='GET' action='/config/export'><button type='submit' class='alt'>Export settings</button></form>
@@ -196,14 +196,20 @@ async function poll() {
   }
 }
 
-let pollTimer = 0, polling = false;
+let pollTimer = 0, polling = false, pollAgain = false;
 async function tick() {
   clearTimeout(pollTimer);
   pollTimer = 0;
-  if (polling) return;
+  if (polling) {
+    pollAgain = true;
+    return;
+  }
   polling = true;
   try {
-    await poll();
+    do {
+      pollAgain = false;
+      await poll();
+    } while (pollAgain);
   } finally {
     polling = false;
   }
@@ -273,17 +279,16 @@ async function loadConfig() {
   }
   problem('config', '');
   // Only fields still as the page arrived: whatever was typed meanwhile stays.
+  // A stored name that is not valid UTF-8 would come back mangled and be saved
+  // that way, so leave it blank (a blank SSID or session name keeps the stored one).
   for (const n of ['ssid', 'name', 'tip', 'tport', 'sip', 'smask', 'sgw', 'sdns']) {
+    if ((n === 'ssid' && !c.ssidOk) || (n === 'name' && !c.nameOk)) continue;
     const f = field(n);
     if (f.value === f.defaultValue) f.value = c[n];
   }
-  // A stored name that is not valid UTF-8 would come back mangled and be saved
-  // that way, so it is left out; a blank SSID or session name keeps the stored one.
   for (const [n, ok] of [['ssid', c.ssidOk], ['name', c.nameOk]]) {
     if (ok) continue;
-    const f = field(n);
-    if (f.value === c[n]) f.value = '';
-    f.placeholder = 'unchanged (the stored name is not UTF-8 text, so it is not shown)';
+    field(n).placeholder = 'unchanged (the stored name is not UTF-8 text, so it is not shown)';
   }
   fillSelect(field('uif'), ifaceOptions(c), c.uif);
   fillSelect(field('ucab'), cableOptions(c, false), c.ucab);
@@ -335,6 +340,11 @@ async function recorder(action) {
 $('r-freeze').addEventListener('click', () => recorder('freeze'));
 $('r-arm').addEventListener('click', () => recorder('arm'));
 
+$('updateform').addEventListener('submit', e => {
+  const f = e.target.elements.fw.files[0];
+  if (!f || !confirm('Flash "' + f.name + '" and reboot?')) e.preventDefault();
+});
+
 // The device refuses a settings file over 4 kB; a bigger one is the wrong file,
 // so say so here rather than send it.
 $('importform').addEventListener('submit', e => {
@@ -354,15 +364,16 @@ $('importform').addEventListener('submit', e => {
 function showNets(s, allowed) {
   const box = $('nets');
   const wasOpen = !!box.querySelector('details[open]');
+  const nets = s.nets || [];
   box.textContent = '';
-  if (s.state > 0) {
+  if (nets.length > 0) {
     const d = document.createElement('details');
     d.className = 'nets';
     d.open = wasOpen;
     const sum = document.createElement('summary');
-    sum.textContent = 'Available networks (' + s.nets.length + ')';
+    sum.textContent = 'Available networks (' + nets.length + ')';
     const table = document.createElement('table');
-    for (const [ssid, rssi, hex] of s.nets) {
+    for (const [ssid, rssi, hex] of nets) {
       const tr = table.insertRow();
       const name = tr.insertCell(), level = tr.insertCell();
       name.className = 'net';
@@ -379,7 +390,7 @@ function showNets(s, allowed) {
     d.append(sum, table);
     box.append(d);
   }
-  $('n-none').hidden = !(allowed && s.state === 0);
+  $('n-none').hidden = !(allowed && s.state >= 0 && nets.length === 0);
   $('n-busy').hidden = !(allowed && s.state < 0);
   $('n-paused').hidden = allowed;
 }
@@ -390,38 +401,53 @@ field('ssid').addEventListener('input', () => {
   field('ssidhex').disabled = true;
 });
 
-async function scan() {
-  const force = new URLSearchParams(location.search).get('scan') === '1';
-  let s = await getJson('/api/scan');
-  const allowed = !s.peer || force;
-  showNets(s, allowed);
-  if (!allowed) return;
-  // The previous list stays up until the new one is in.
+let scanning = false;
+async function scan(forceArg) {
+  if (scanning) return;
+  scanning = true;
   try {
-    await request('/api/scan' + (force ? '?force=1' : ''), {method: 'POST'});
-  } catch (e) {
-    if (e.status === 409) showNets(s, false);  // a session came up meanwhile
-    else if (s.state <= 0) showNets({state: 0, nets: []}, true);
-    return;
-  }
-  if (s.state <= 0) showNets({state: -1, nets: []}, true);
-  // Keep asking through -2 as well: the core gives an async scan 6 s and then
-  // reports it failed, but with the station or the setup AP holding a channel
-  // the radio keeps going back to it, a scan runs longer, and the results
-  // still arrive (measured: 26 networks, a second after the "failure"). A
-  // request can fail too while the radio is away; keep asking through that.
-  for (let i = 0; i < 20; i++) {
-    await sleep(1000);
+    const qsForce = new URLSearchParams(location.search).get('scan') === '1';
+    const force = !!forceArg || qsForce;
+    // Strip ?scan=1 from the URL so reloading later does not keep forcing a
+    // disruptive WiFi scan while a MIDI session is live.
+    if (qsForce && history.replaceState) history.replaceState(null, '', location.pathname);
+    let s = await getJson('/api/scan');
+    const allowed = !s.peer || force;
+    showNets(s, allowed);
+    if (!allowed) return;
+    // The previous list stays up until the new one is in.
     try {
-      s = await getJson('/api/scan');
+      await request('/api/scan' + (force ? '?force=1' : ''), {method: 'POST'});
     } catch (e) {
-      continue;
+      if (e.status === 409) showNets(s, false);  // a session came up meanwhile
+      else if (s.state <= 0) showNets({state: 0, nets: []}, true);
+      return;
     }
-    if (s.state >= 0) break;
+    if (s.state <= 0) showNets({state: -1, nets: []}, true);
+    // Keep asking through -2 as well: the core gives an async scan 6 s and then
+    // reports it failed, but with the station or the setup AP holding a channel
+    // the radio keeps going back to it, a scan runs longer, and the results
+    // still arrive (measured: 26 networks, a second after the "failure"). A
+    // request can fail too while the radio is away; keep asking through that.
+    for (let i = 0; i < 20; i++) {
+      await sleep(1000);
+      try {
+        s = await getJson('/api/scan');
+      } catch (e) {
+        continue;
+      }
+      if (s.state >= 0) break;
+    }
+    // Nothing in time: "No networks found yet -- reload to rescan."
+    showNets(s.state >= 0 ? s : {state: 0, nets: []}, true);
+  } finally {
+    scanning = false;
   }
-  // Nothing in time: "No networks found yet -- reload to rescan."
-  showNets(s.state >= 0 ? s : {state: 0, nets: []}, true);
 }
+$('n-force').addEventListener('click', e => {
+  e.preventDefault();
+  scan(true);
+});
 
 (async () => {
   // Settings load beside the first status request rather than after it.

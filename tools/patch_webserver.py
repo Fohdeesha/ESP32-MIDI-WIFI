@@ -45,7 +45,7 @@ import sys
 
 Import("env")  # noqa: F821  (injected by PlatformIO/SCons)
 
-PATCHSET = 1
+PATCHSET = 2
 
 FRAMEWORK = env.PioPlatform().get_package_dir("framework-arduinoespressif32")  # noqa: F821
 SRC_LIB = os.path.join(FRAMEWORK, "libraries", "WebServer")
@@ -233,6 +233,32 @@ static bool waitForFormData(WiFiClient& client, unsigned long start)
 """,
             """            _currentUpload.reset(new HTTPUpload());
             sawFile = true;  // [patched:deadline]
+""",
+            1,
+        ),
+        (
+            "file part end",
+            """            if (!client.connected()) return _parseFormUploadAborted();
+""",
+            """            // [patched:deadline] UPLOAD_FILE_END has already run: clear
+            // sawFile so a trailing error cannot fire ABORTED after END, and
+            // still read buffered "--" bytes if the peer half-closed cleanly.
+            sawFile = false;
+            if (!client.connected() && !client.available()) return false;
+""",
+            1,
+        ),
+        (
+            "get header trim",
+            """      headerName = req.substring(0, headerDiv);
+      headerValue = req.substring(headerDiv + 2);
+      _collectHeader(headerName.c_str(),headerValue.c_str());
+""",
+            """      headerName = req.substring(0, headerDiv);
+      // [patched:header-trim] OWS after ':' is optional in HTTP/1.1 (matches POST path)
+      headerValue = req.substring(headerDiv + 1);
+      headerValue.trim();
+      _collectHeader(headerName.c_str(),headerValue.c_str());
 """,
             1,
         ),

@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 
+#include <atomic>
 #include <cstring>
 
 #include "config.h"
@@ -26,7 +27,7 @@ uint8_t s_cable = 0;
 uint8_t s_outCable = 0;
 uint8_t s_outNibble = 0;
 
-uint32_t s_forwarded = 0;
+std::atomic<uint32_t> s_forwarded{0};
 
 // SysEx arrives as 3-byte chunks (CIN 0x4) closed by a 1/2/3-byte end chunk
 // (CIN 0x5-0x7) and is collected here: a message that fits goes out whole,
@@ -41,10 +42,11 @@ uint16_t s_sysexLen = 0;             // 0 = no SysEx in progress
 bool s_sysexSegmented = false;       // part of this message is already sent
 uint8_t s_sysexCable = 0;            // cable the message in progress is on
 
-void sysexByte(uint8_t b) {
+void sysexByte(uint8_t b, bool& emitted) {
     if (s_sysexLen == SYSEX_SEG) {
         s_sysex[s_sysexLen++] = 0xF0;  // "continues" marker
         RtpMidi::sendSysEx(s_sysex, s_sysexLen);
+        emitted = true;
         s_sysexSegmented = true;
         s_sysex[0] = 0xF7;  // the next segment opens with the continuation marker
         s_sysexLen = 1;
@@ -56,37 +58,44 @@ void sysexByte(uint8_t b) {
 // RFC 6295 cancel sublist (F7 F4) tells the receiver to discard that part, so
 // its reassembly is neither left waiting for a tail that will not come nor
 // handed the truncated message as if it were complete.
-void sysexAbandon() {
-    if (s_sysexSegmented) {
+bool sysexAbandon() {
+    const bool sentCancel = s_sysexSegmented;
+    if (sentCancel) {
         static const uint8_t CANCEL[2] = {0xF7, 0xF4};
         RtpMidi::sendSysEx(CANCEL, sizeof(CANCEL));
     }
     s_sysexLen = 0;
     s_sysexSegmented = false;
+    return sentCancel;
 }
 
 // One USB-MIDI SysEx packet: CIN 0x4 = 3 bytes that start or continue the
-// message, CIN 0x5-0x7 = 1-3 bytes that end it.
-void sysexPacket(const uint8_t p[4]) {
+// message, CIN 0x5-0x7 = 1-3 bytes that end it. Sets `accepted` if the piece
+// belonged to a message and `emitted` if anything was actually handed to
+// RtpMidi::sendSysEx().
+void sysexPacket(const uint8_t p[4], bool& accepted, bool& emitted) {
     const uint8_t cin = p[0] & 0x0F;
     const uint8_t cable = p[0] >> 4;
     if (p[1] == 0xF0) {
-        sysexAbandon();  // a new message ends one that never saw its F7
+        if (sysexAbandon()) emitted = true;  // a new message ends one that never saw its F7
         s_sysexCable = cable;
     } else if (!s_sysexLen || cable != s_sysexCable) {
         // Not part of a message in progress: its start was missed, or it is
         // another cable's SysEx interleaved into a merged stream -- which
         // cannot be spliced into this one either way.
+        accepted = false;
         return;
     }
+    accepted = true;
     const uint8_t n = cin == 0x4 ? 3 : cin - 0x4;
-    for (uint8_t i = 0; i < n; i++) sysexByte(p[1 + i]);
+    for (uint8_t i = 0; i < n; i++) sysexByte(p[1 + i], emitted);
     if (cin == 0x4) return;
     // An end packet whose last byte is not EOX is out of spec; terminate the
     // message anyway rather than leave the receiver collecting forever.
-    if (p[n] != 0xF7) sysexByte(0xF7);
+    if (p[n] != 0xF7) sysexByte(0xF7, emitted);
     RtpMidi::sendSysEx(s_sysex, s_sysexLen);
-    s_forwarded++;
+    emitted = true;
+    s_forwarded.fetch_add(1, std::memory_order_relaxed);
     s_sysexLen = 0;
     s_sysexSegmented = false;
 }
@@ -119,7 +128,7 @@ constexpr uint32_t UPLINK_TOKEN_MS = 10;
 constexpr uint8_t UPLINK_BURST = 4;
 uint8_t s_upTokens = UPLINK_BURST;
 uint32_t s_upRefillMs = 0;
-uint32_t s_upPackets = 0;  // passes that forwarded anything (~datagrams)
+std::atomic<uint32_t> s_upPackets{0};  // passes that forwarded anything (~datagrams)
 
 bool uplinkReady(uint32_t now) {
     while (s_upTokens < UPLINK_BURST && now - s_upRefillMs >= UPLINK_TOKEN_MS) {
@@ -181,48 +190,59 @@ void MidiBridge::tick() {
             Recorder::putPacket(Recorder::USB_IN, Recorder::IN_NO_PEER, p);
             continue;
         }
-        bool sent = true;  // false: a packet this bridge does not forward
+        bool sent = true;      // false: a packet this bridge does not forward
+        bool emitted = false;  // true: at least one RtpMidi::send* call went out
         uint8_t ch = (p[1] & 0x0F) + 1;
+        const uint8_t d1 = p[2] & 0x7F;
+        const uint8_t d2 = p[3] & 0x7F;
         switch (p[0] & 0x0F) {
             case 0x8:
-                RtpMidi::sendNoteOff(ch, p[2], p[3]);
-                s_forwarded++;
+                RtpMidi::sendNoteOff(ch, d1, d2);
+                s_forwarded.fetch_add(1, std::memory_order_relaxed);
+                emitted = true;
                 break;
             case 0x9:
-                RtpMidi::sendNoteOn(ch, p[2], p[3]);
-                s_forwarded++;
+                RtpMidi::sendNoteOn(ch, d1, d2);
+                s_forwarded.fetch_add(1, std::memory_order_relaxed);
+                emitted = true;
                 break;
             case 0xA:
-                RtpMidi::sendAfterTouchPoly(ch, p[2], p[3]);
-                s_forwarded++;
+                RtpMidi::sendAfterTouchPoly(ch, d1, d2);
+                s_forwarded.fetch_add(1, std::memory_order_relaxed);
+                emitted = true;
                 break;
             case 0xB:
-                RtpMidi::sendControlChange(ch, p[2], p[3]);
-                s_forwarded++;
+                RtpMidi::sendControlChange(ch, d1, d2);
+                s_forwarded.fetch_add(1, std::memory_order_relaxed);
+                emitted = true;
                 break;
             case 0xC:
-                RtpMidi::sendProgramChange(ch, p[2]);
-                s_forwarded++;
+                RtpMidi::sendProgramChange(ch, d1);
+                s_forwarded.fetch_add(1, std::memory_order_relaxed);
+                emitted = true;
                 break;
             case 0xD:
-                RtpMidi::sendAfterTouch(ch, p[2]);
-                s_forwarded++;
+                RtpMidi::sendAfterTouch(ch, d1);
+                s_forwarded.fetch_add(1, std::memory_order_relaxed);
+                emitted = true;
                 break;
             case 0xE:
-                RtpMidi::sendPitchBend(ch, (p[2] | (p[3] << 7)) - 8192);
-                s_forwarded++;
+                RtpMidi::sendPitchBend(ch, (d1 | (d2 << 7)) - 8192);
+                s_forwarded.fetch_add(1, std::memory_order_relaxed);
+                emitted = true;
                 break;
             case 0x4:  // SysEx starts or continues (3 bytes)
             case 0x6:  // SysEx ends with 2 bytes
             case 0x7:  // SysEx ends with 3 bytes
-                sysexPacket(p);
+                sysexPacket(p, sent, emitted);
                 break;
             case 0x5:  // SysEx ends with 1 byte -- or a 1-byte System Common
                 if (p[1] == 0xF7) {
-                    sysexPacket(p);
+                    sysexPacket(p, sent, emitted);
                 } else if (p[1] == 0xF6) {  // tune request
                     RtpMidi::sendSystemCommon(0xF6, 0, 0);
-                    s_forwarded++;
+                    s_forwarded.fetch_add(1, std::memory_order_relaxed);
+                    emitted = true;
                 } else {
                     sent = false;
                 }
@@ -232,8 +252,9 @@ void MidiBridge::tick() {
             case 0x2:  // 2 bytes: MTC quarter frame (F1), song select (F3)
             case 0x3:  // 3 bytes: song position (F2)
                 if (p[1] == 0xF1 || p[1] == 0xF2 || p[1] == 0xF3) {
-                    RtpMidi::sendSystemCommon(p[1], p[2], p[3]);
-                    s_forwarded++;
+                    RtpMidi::sendSystemCommon(p[1], d1, d2);
+                    s_forwarded.fetch_add(1, std::memory_order_relaxed);
+                    emitted = true;
                 } else {
                     sent = false;
                 }
@@ -244,7 +265,8 @@ void MidiBridge::tick() {
                 if (p[1] == 0xF8 || p[1] == 0xFA || p[1] == 0xFB || p[1] == 0xFC ||
                     p[1] == 0xFF) {
                     RtpMidi::sendRealTime(p[1]);
-                    s_forwarded++;
+                    s_forwarded.fetch_add(1, std::memory_order_relaxed);
+                    emitted = true;
                 } else {
                     sent = false;
                 }
@@ -255,28 +277,28 @@ void MidiBridge::tick() {
         }
         // A SysEx piece counts as sent: it went into the message being collected.
         Recorder::putPacket(Recorder::USB_IN, sent ? Recorder::IN_FORWARDED : 0, p);
-        bridged++;
+        if (emitted) bridged++;
     }
     if (bridged) {
         s_upTokens--;
-        s_upPackets++;
+        s_upPackets.fetch_add(1, std::memory_order_relaxed);
         Recorder::put(Recorder::UPLINK, (uint8_t)(bridged < 255 ? bridged : 255), &s_upTokens, 1);
     }
 }
 
 uint32_t MidiBridge::forwardedCount() {
-    return s_forwarded;
+    return s_forwarded.load(std::memory_order_relaxed);
 }
 
 uint32_t MidiBridge::uplinkPackets() {
-    return s_upPackets;
+    return s_upPackets.load(std::memory_order_relaxed);
 }
 
 // ---- RTP -> USB (0.7.0) ----------------------------------------------------
 // Everything goes out on the configured cable, mirroring the inbound filter.
 
 namespace {
-uint32_t s_returned = 0;
+std::atomic<uint32_t> s_returned{0};
 
 // SysEx toward the device arrives in SEGMENTS whenever it is long: the MIDI
 // library splits anything over its SysExMaxSize (128 bytes), and AppleMIDI
@@ -327,37 +349,44 @@ void usbSend(uint8_t cin, uint8_t status, uint8_t d1, uint8_t d2) {
     // than taken for this message's data.
     if (s_sxOpen) sxEnd();
     uint8_t pkt[4] = {(uint8_t)(s_outNibble | cin), status, d1, d2};
-    if (UsbMidi::writePacket(pkt)) s_returned++;
+    if (UsbMidi::writePacket(pkt)) s_returned.fetch_add(1, std::memory_order_relaxed);
 }
 }  // namespace
 
 void MidiBridge::rtpNoteOn(uint8_t ch, uint8_t note, uint8_t vel) {
-    usbSend(0x9, 0x90 | (ch - 1), note, vel);
+    if (ch < 1 || ch > 16) return;
+    usbSend(0x9, 0x90 | ((ch - 1) & 0x0F), note, vel);
 }
 
 void MidiBridge::rtpNoteOff(uint8_t ch, uint8_t note, uint8_t vel) {
-    usbSend(0x8, 0x80 | (ch - 1), note, vel);
+    if (ch < 1 || ch > 16) return;
+    usbSend(0x8, 0x80 | ((ch - 1) & 0x0F), note, vel);
 }
 
 void MidiBridge::rtpControlChange(uint8_t ch, uint8_t controller, uint8_t value) {
-    usbSend(0xB, 0xB0 | (ch - 1), controller, value);
+    if (ch < 1 || ch > 16) return;
+    usbSend(0xB, 0xB0 | ((ch - 1) & 0x0F), controller, value);
 }
 
 void MidiBridge::rtpProgramChange(uint8_t ch, uint8_t program) {
-    usbSend(0xC, 0xC0 | (ch - 1), program, 0);
+    if (ch < 1 || ch > 16) return;
+    usbSend(0xC, 0xC0 | ((ch - 1) & 0x0F), program, 0);
 }
 
 void MidiBridge::rtpAfterTouch(uint8_t ch, uint8_t pressure) {
-    usbSend(0xD, 0xD0 | (ch - 1), pressure, 0);
+    if (ch < 1 || ch > 16) return;
+    usbSend(0xD, 0xD0 | ((ch - 1) & 0x0F), pressure, 0);
 }
 
 void MidiBridge::rtpAfterTouchPoly(uint8_t ch, uint8_t note, uint8_t pressure) {
-    usbSend(0xA, 0xA0 | (ch - 1), note, pressure);
+    if (ch < 1 || ch > 16) return;
+    usbSend(0xA, 0xA0 | ((ch - 1) & 0x0F), note, pressure);
 }
 
 void MidiBridge::rtpPitchBend(uint8_t ch, int value) {
+    if (ch < 1 || ch > 16) return;
     uint16_t v = (uint16_t)(value + 8192);
-    usbSend(0xE, 0xE0 | (ch - 1), v & 0x7F, (v >> 7) & 0x7F);
+    usbSend(0xE, 0xE0 | ((ch - 1) & 0x0F), v & 0x7F, (v >> 7) & 0x7F);
 }
 
 void MidiBridge::rtpSysEx(const uint8_t* data, uint16_t length) {
@@ -392,7 +421,7 @@ void MidiBridge::rtpSysEx(const uint8_t* data, uint16_t length) {
     }
     if (ends) {
         sxEnd();
-        if (s_sxOk) s_returned++;  // one event per complete SysEx
+        if (s_sxOk) s_returned.fetch_add(1, std::memory_order_relaxed);  // one event per complete SysEx
     }
 }
 
@@ -407,11 +436,11 @@ void MidiBridge::rtpRealTime(uint8_t status) {
     // Real-time may sit inside a SysEx without ending it, so it bypasses
     // usbSend() and leaves an open SysEx alone.
     uint8_t pkt[4] = {(uint8_t)(s_outNibble | 0xF), status, 0, 0};
-    if (UsbMidi::writePacket(pkt)) s_returned++;
+    if (UsbMidi::writePacket(pkt)) s_returned.fetch_add(1, std::memory_order_relaxed);
 }
 
 uint32_t MidiBridge::returnedCount() {
-    return s_returned;
+    return s_returned.load(std::memory_order_relaxed);
 }
 
 // ---- Session health (1.2.0) ------------------------------------------------
@@ -502,12 +531,20 @@ void MidiBridge::healthTick() {
 
 namespace {
 // Chunk one complete sysex (F0..F7) into USB-MIDI event packets on the
-// configured cable.
+// configured cable. If a packet is dropped mid-frame (TX queue full), stop
+// sending the body and attempt a single EOX packet so the device isn't left
+// mid-SysEx.
 void usbSysEx(const uint8_t* data, uint16_t length) {
     uint16_t i = 0;
     while (length - i > 3) {
         uint8_t pkt[4] = {(uint8_t)(s_outNibble | 0x4), data[i], data[i + 1], data[i + 2]};
-        UsbMidi::writePacket(pkt);
+        if (!UsbMidi::writePacket(pkt)) {
+            if (i > 0) {
+                uint8_t eox[4] = {(uint8_t)(s_outNibble | 0x5), 0xF7, 0, 0};
+                UsbMidi::writePacket(eox);
+            }
+            return;
+        }
         i += 3;
     }
     uint8_t rem = length - i;

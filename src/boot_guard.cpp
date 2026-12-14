@@ -22,7 +22,7 @@ uint32_t s_loopPeriodMaxUs = 0;
 
 void setFailCount(uint8_t n) {
     if (n == s_fails) return;  // no NVS write when nothing changes
-    prefs.begin("bootguard", false);
+    if (!prefs.begin("bootguard", false)) return;
     prefs.putUChar("fails", n);
     prefs.end();
     s_fails = n;
@@ -43,9 +43,10 @@ bool crashed(esp_reset_reason_t why) {
 }  // namespace
 
 void BootGuard::begin() {
-    prefs.begin("bootguard", false);
-    s_fails = prefs.getUChar("fails", 0);
-    prefs.end();
+    if (prefs.begin("bootguard", false)) {
+        s_fails = prefs.getUChar("fails", 0);
+        prefs.end();
+    }
     // Only a run that ended in a crash counts toward the rollback (1.7.2).
     // Every boot used to, cleared only after 30 s of uptime -- so three quick
     // power cycles (a battery bank cutting out and back, a loose cable, a
@@ -59,12 +60,15 @@ void BootGuard::begin() {
             Serial.printf("[boot] %u consecutive crashed boots\n", fails);
             if (Update.canRollBack()) {
                 Serial.println("[boot] rolling back to previous firmware");
-                setFailCount(0);
-                Serial.flush();
-                Update.rollBack();
-                ESP.restart();
+                if (Update.rollBack()) {
+                    setFailCount(0);
+                    Serial.flush();
+                    ESP.restart();
+                }
+                Serial.println("[boot] rollback failed, continuing");
+            } else {
+                Serial.println("[boot] no rollback image available, continuing");
             }
-            Serial.println("[boot] no rollback image available, continuing");
             setFailCount(0);
         }
     }

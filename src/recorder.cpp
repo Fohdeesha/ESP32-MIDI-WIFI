@@ -294,20 +294,29 @@ uint64_t Recorder::seqAt(uint64_t us) {
     portEXIT_CRITICAL(&s_mux);
     if (!lo) return 0;
     uint64_t found = lo - 1;
-    while (lo <= hi) {
+    for (int step = 0; step < 64 && lo <= hi; step++) {
         const uint64_t mid = lo + (hi - lo) / 2;
         Rec r;
         uint64_t next, lost;
-        if (read(mid, &r, 1, next, lost) != 1 || lost) {
-            lo = next;  // overwritten meanwhile: the ring moved on
-            continue;
+        if (read(mid, &r, 1, next, lost) != 1) break;
+        const uint64_t actual = next - 1;
+        if (lost) {
+            // Overwritten meanwhile: read() returned the new oldest record at
+            // `actual`. Advance the search window and still test this record.
+            if (found < actual - 1) found = actual - 1;
+            if (actual > hi) {
+                portENTER_CRITICAL(&s_mux);
+                hi = s_seq;
+                portEXIT_CRITICAL(&s_mux);
+            }
+            lo = actual;
         }
-        if (fullTime(r, mid) <= us) {
-            found = mid;
-            lo = mid + 1;
+        if (fullTime(r, actual) <= us) {
+            found = actual;
+            lo = actual + 1;
         } else {
-            if (mid == 0) break;
-            hi = mid - 1;
+            if (actual == 0 || actual <= lo) break;
+            hi = actual - 1;
         }
     }
     return found;
