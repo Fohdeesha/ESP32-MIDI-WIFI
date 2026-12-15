@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.11.3
+
+- Fixed a crash when something posts to the firmware upload or settings import page without a file in it
+
 ## 1.11.2
 
 - Setup hotspot uses your TX power setting now, not full power

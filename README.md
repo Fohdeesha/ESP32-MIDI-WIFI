@@ -106,8 +106,8 @@ every SysEx byte that stalls everything. The script fails the build if the
 library ever changes, so it can't quietly ship unpatched.
 
 It also builds a patched copy of the Arduino core's web server
-(`tools/patch_webserver.py`), which had no time limit on reading a request, so
-one bad request could hang it. The core itself is left alone.
+(`tools/patch_webserver.py`). Unpatched, one bad request could hang it or
+crash the board. The core itself is left alone.
 
 The web page is `web/index.html`. The build gzips it into the firmware
 (`tools/embed_web.py`), and it gets its data from the device as JSON.

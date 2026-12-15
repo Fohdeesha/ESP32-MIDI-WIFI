@@ -29,6 +29,13 @@ as for a dropped connection; that now also happens when a request carries more
 fields than the parser holds after a file part, which used to end the request
 without telling the handler.
 
+Found 2026-12-15: a POST that is not multipart (no body at all, say) sent to a
+route with an upload handler (/update, /config/import) ran that handler as a
+"raw" handler, where server.upload() dereferences a null pointer: a PANIC
+reset from anyone on the network, before any password check, in every
+release since 0.4.0. No route here uses raw handlers, so canRaw() is now
+always false and such a POST reaches the route's own handler.
+
 The framework's own copy is never touched. Each build copies the library into
 the build directory, patches it there, and puts that copy ahead of the
 framework's libraries, so #include <WebServer.h> finds it first. Every patch
@@ -45,7 +52,7 @@ import sys
 
 Import("env")  # noqa: F821  (injected by PlatformIO/SCons)
 
-PATCHSET = 2
+PATCHSET = 3
 
 FRAMEWORK = env.PioPlatform().get_package_dir("framework-arduinoespressif32")  # noqa: F821
 SRC_LIB = os.path.join(FRAMEWORK, "libraries", "WebServer")
@@ -299,6 +306,29 @@ static bool waitForFormData(WiFiClient& client, unsigned long start)
   unsigned long _reqStart = 0;  // [patched:deadline] when this request began
   bool _longUpload = false;
   bool _uploadAbort = false;
+""",
+            1,
+        ),
+    ],
+    "src/detail/RequestHandlersImpl.h": [
+        (
+            "no raw",
+            """    bool canRaw(String requestUri) override {
+        if (!_ufn || _method == HTTP_GET)
+            return false;
+
+        return true;
+    }
+""",
+            """    bool canRaw(String requestUri) override {
+        // [patched:no-raw] Never: a POST that is not multipart, sent to a
+        // route with an upload handler, ran that handler as a "raw" one, where
+        // server.upload() is a null reference -- a crash, before any password
+        // check. Such a POST now reaches the route's handler with its body read
+        // like any form's (under the request deadline). Nothing here uses raw.
+        (void)requestUri;
+        return false;
+    }
 """,
             1,
         ),

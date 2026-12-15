@@ -23,8 +23,10 @@
 
 // tools/patch_webserver.py bounds two waits in the core's WebServer that let
 // one client with no password hang the server, and with it the board (1.10.0,
-// see the script). Never build against a copy it has not patched.
-#if !defined(ESP32_MIDI_WIFI_WEBSERVER_PATCHSET) || ESP32_MIDI_WIFI_WEBSERVER_PATCHSET != 2
+// see the script), and stops a POST that is not multipart from running an
+// upload handler with no upload, a crash (1.11.3). Never build against a copy
+// it has not patched.
+#if !defined(ESP32_MIDI_WIFI_WEBSERVER_PATCHSET) || ESP32_MIDI_WIFI_WEBSERVER_PATCHSET != 3
 #error "WebServer is the core's unpatched copy: the build must use tools/patch_webserver.py's"
 #endif
 
@@ -45,6 +47,9 @@ namespace {
 WebServer server(80);
 bool uploadAuthorized = false;
 bool uploadEmpty = false;  // the last upload carried no file at all
+// This request carried a file part. A POST with none (not multipart at all)
+// reaches handleUpdatePost() with the flags above left from an earlier upload.
+bool uploadSeen = false;
 // The upload handler has already answered (it refused the file mid-upload).
 // If the refusal came with the last chunk the request still completes, and
 // handleUpdatePost() must not answer a second time.
@@ -1467,6 +1472,8 @@ void handleImportPost() {
 }
 
 void handleUpdatePost() {
+    const bool seen = uploadSeen;
+    uploadSeen = false;  // a later request must never see this upload
     if (uploadAnswered) {
         uploadAnswered = false;
         return;
@@ -1474,6 +1481,10 @@ void handleUpdatePost() {
     if (!authOk()) return server.requestAuthentication();
     if (refuseCrossOrigin()) return;
     noCacheHeaders();
+    if (!seen) {
+        server.send(400, "text/html", "Update failed: no firmware file was selected.");
+        return;
+    }
     if (!uploadAuthorized) {
         server.send(401, "text/plain", "unauthorized");
         return;
@@ -1506,6 +1517,7 @@ void handleUpdateUpload() {
         // handleUpdatePost() came after its firmware was in place for the next
         // reboot.
         uploadAuthorized = authOk() && sameOrigin() && hostOk();
+        uploadSeen = true;
         uploadEmpty = false;
         uploadAnswered = false;
         if (!uploadAuthorized) {
@@ -1563,6 +1575,7 @@ void handleUpdateUpload() {
     } else if (up.status == UPLOAD_FILE_ABORTED) {
         if (uploadAuthorized) Update.abort();
         uploadAuthorized = false;
+        uploadSeen = false;
         uploadAnswered = false;  // the request ends here: no handler follows
         Serial.println("[web] firmware upload aborted");
     }
